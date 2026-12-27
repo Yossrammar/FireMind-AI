@@ -6,6 +6,7 @@ shrunk. Light always comes from the top left.
 
 import math
 import random
+from dataclasses import dataclass
 from functools import lru_cache
 
 import pygame
@@ -191,7 +192,25 @@ def _rock(radius: float, palette: Palette, rng: random.Random) -> pygame.Surface
 
 # --- Buildings ---------------------------------------------------------------------
 
+@dataclass(frozen=True)
+class HouseLook:
+    """Colours and measures of a painted house (in SS-times enlarged pixels), used to paint its ruin."""
+    roof: tuple[int, int, int]
+    wall: tuple[int, int, int]
+    ridge_horizontal: bool
+    left: float
+    right: float
+    top: float
+    eave: float
+    bottom: float
+    chimney: tuple[float, float]
+
+
 def paint_house(house: House) -> pygame.Surface:
+    return paint_house_with_look(house)[0]
+
+
+def paint_house_with_look(house: House) -> tuple[pygame.Surface, HouseLook]:
     """A house seen from above and slightly from the south: tiled roof plus front wall."""
     rng = random.Random(house.style)
     unit = WORLD_CELL_PX * SS
@@ -206,13 +225,16 @@ def paint_house(house: House) -> pygame.Surface:
     eave = bottom - wall_height
     _paint_wall(canvas, left + 0.09 * unit, right - 0.09 * unit, eave, bottom, wall_color, roof_color, rng)
 
-    if house.cols > house.rows or (house.cols == house.rows and rng.random() < 0.5):
+    ridge_horizontal = house.cols > house.rows or (house.cols == house.rows and rng.random() < 0.5)
+    if ridge_horizontal:
         _paint_hip_roof(canvas, left, right, top, eave + 0.08 * unit, roof_color, rng)
     else:
         _paint_gable_roof(canvas, left, right, top, eave + 0.08 * unit, roof_color, rng)
 
-    _paint_chimney(canvas, left + (right - left) * rng.choice((0.26, 0.72)), top + (eave - top) * 0.30, unit)
-    return shrink(canvas, SS)
+    chimney = left + (right - left) * rng.choice((0.26, 0.72)), top + (eave - top) * 0.30
+    _paint_chimney(canvas, *chimney, unit)
+    look = HouseLook(roof_color, wall_color, ridge_horizontal, left, right, top, eave, bottom, chimney)
+    return shrink(canvas, SS), look
 
 
 def _paint_wall(canvas, left, right, top, bottom, color, roof_color, rng) -> None:

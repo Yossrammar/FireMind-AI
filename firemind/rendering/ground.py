@@ -53,8 +53,12 @@ def _footpath_distance(world: WorldMap, x: np.ndarray, y: np.ndarray) -> np.ndar
     return distance
 
 
-def paint_ground(world: WorldMap) -> Generator[tuple[float, str], None, pygame.Surface]:
-    """Generator: yields (progress, description) between steps and returns the image."""
+def paint_ground(world: WorldMap, fields: dict[str, np.ndarray] | None = None
+                 ) -> Generator[tuple[float, str], None, pygame.Surface]:
+    """Generator: yields (progress, description) between steps and returns the image.
+
+    `fields` receives the noise and distance fields, so that burned_ground.py can paint the same land.
+    """
     rng = np.random.default_rng((world.seed, 1))  # separate stream: does not affect the map
     palette = PALETTES[world.config.environment]
     cell = GROUND_CELL_PX
@@ -127,5 +131,8 @@ def paint_ground(world: WorldMap) -> Generator[tuple[float, str], None, pygame.S
     _blend(image, (232, 244, 238), 0.45 * np.exp(-np.square((river - 0.05) / 0.035)))
     image *= (1 + water * (fine - 0.5) * 0.10)[..., None]
 
+    if fields is not None:
+        fields.update(large=large, medium=medium, fine=fine, grain=grain, wobble=wobble, relief=relief,
+                      road=road, river=river, paths=paths)
     pixels = np.clip(image, 0, 255).astype(np.uint8).swapaxes(0, 1)  # pygame wants [x, y]
     return pygame.surfarray.make_surface(pixels)

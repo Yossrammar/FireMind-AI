@@ -24,6 +24,13 @@ KEY_PAN_SPEED = 900      # pixels per second with the arrow keys
 WORLD_CELL_PX = 64       # resolution of the cached world image
 GROUND_CELL_PX = 32      # resolution of the numpy-painted ground (then upscaled)
 
+# --- Fire overlay ------------------------------------------------------------
+FIRE_COLORS = {
+    "hot": (255, 214, 92),
+    "flame": (236, 82, 24),
+    "ember": (176, 62, 38),
+}
+
 # --- Palette ---------------------------------------------------------------
 BACKGROUND = (11, 20, 24)        # 0B1418
 SECONDARY = (17, 31, 37)         # 111F25

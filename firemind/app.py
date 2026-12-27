@@ -2,8 +2,8 @@
 
 Every frame has three separate steps:
     handle_events -> update(dt) -> render
-`render` only reads data. A later simulation can therefore run inside `update`
-with its own fixed time step, independent of the frame rate.
+`render` only reads data. The fire simulation runs inside `update` with its own
+fixed time step, independent of the frame rate (see simulation/runner.py).
 """
 
 import os
@@ -104,6 +104,37 @@ class App:
             self.state.reset_world()
             self.camera.fit()
             self._show_message(f"Map reset to seed {self.state.world.seed}")
+
+    # --- Fire simulation -------------------------------------------------------------
+    @property
+    def _fire_ready(self) -> bool:
+        return self.state is not None and self._builder is None
+
+    def toggle_simulation(self) -> None:
+        if self._fire_ready:
+            self.state.fire.toggle()
+
+    def step_simulation(self) -> None:
+        if not self._fire_ready:
+            return
+        fire = self.state.fire
+        if fire.step_once():
+            # A single tick also moves the flames and the smoke by the duration of one tick.
+            self.renderer.effects.update(1 / fire.simulation.parameters.ticks_per_second, fire.simulation)
+        else:
+            self._show_message("Pause the simulation to advance single ticks")
+
+    def reset_fire(self) -> None:
+        """Only the fire starts again; map, camera and selection stay as they are."""
+        if self._fire_ready:
+            self.state.fire.reset()
+            self._show_message("Fire reset")
+
+    def _click_cell(self, cell: tuple[int, int] | None) -> None:
+        """A click inspects the cell and, if it is unburned forest, sets it on fire."""
+        self.state.select(cell)
+        if cell and self.state.ignite(*cell):
+            self._show_message(f"Fire started at {cell[0]}, {cell[1]}")
 
     def copy_seed(self) -> None:
         if self.state:
@@ -207,12 +238,16 @@ class App:
                 self.toggle_fullscreen()
             elif self.state:
                 self.state.select(None)
+        elif event.key == pygame.K_SPACE:
+            self.toggle_simulation()
         elif event.key == pygame.K_n:
+            self.step_simulation()
+        elif event.key == pygame.K_m:
             self.open_map_dialog()
         elif event.key == pygame.K_d:
             self.random_map()
         elif event.key == pygame.K_r:
-            self.reset_map()
+            self.reset_fire()
         elif event.key == pygame.K_g:
             self.toggle_grid()
         elif event.key == pygame.K_f:
@@ -243,9 +278,8 @@ class App:
             else:
                 self.camera.pan(*event.rel)
         elif event.type == pygame.MOUSEBUTTONUP and self._drag_start:
-            # A press and release without movement is a click: inspect the cell.
             if not self._dragging and event.button == 1 and self._builder is None:
-                self.state.select(self.camera.screen_to_cell(*event.pos))
+                self._click_cell(self.camera.screen_to_cell(*event.pos))
             self._cancel_drag()
 
     def _cancel_drag(self) -> None:
@@ -263,6 +297,8 @@ class App:
             self.progress = next(self._builder, None)
             if self.progress is None:
                 self._builder = None
+        if self._fire_ready and not self.dialog.is_open:  # the fire waits behind the dialog
+            self._advance_fire(dt)
         keys = pygame.key.get_pressed()
         dx = keys[pygame.K_LEFT] - keys[pygame.K_RIGHT]
         dy = keys[pygame.K_UP] - keys[pygame.K_DOWN]
@@ -270,15 +306,26 @@ class App:
             self.camera.pan(dx * config.KEY_PAN_SPEED * dt, dy * config.KEY_PAN_SPEED * dt)
         self.camera.update(dt)
         mouse = (-1, -1) if self.dialog.is_open else self.mouse  # no hover effects behind the dialog
-        self.hovered_cell = self.camera.screen_to_cell(*mouse) if self.state else None
+        on_map = self.state and not self.interface.covers(mouse)
+        self.hovered_cell = self.camera.screen_to_cell(*mouse) if on_map else None
         self.interface.update(dt, mouse)
         self.dialog.update(dt, self.mouse)
+
+    def _advance_fire(self, dt: float) -> None:
+        fire = self.state.fire
+        was_running = not fire.paused
+        fire.advance(dt)
+        if was_running and fire.paused:
+            self._show_message(f"The fire went out after {fire.simulation.tick} ticks")
+        # The effects stand still while paused. Once the fire is out, the last smoke may drift away.
+        moving = was_running or not fire.simulation.is_active
+        self.renderer.effects.update(dt if moving else 0.0, fire.simulation)
 
     def render(self) -> None:
         if self.renderer:
             hovered = None if self._dragging or self._builder else self.hovered_cell
             self.renderer.draw(self.screen, self.camera, self.time, self.state.show_grid, hovered,
-                               self.state.selected)
+                               self.state.selected, self.state.fire.simulation, self.state.fire.paused)
         else:
             self.screen.fill(config.BACKGROUND)
         self.interface.draw(self.screen)

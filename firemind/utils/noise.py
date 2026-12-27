@@ -1,5 +1,7 @@
 """Smooth random fields used by map generation and ground painting."""
 
+from functools import lru_cache
+
 import numpy as np
 
 
@@ -33,9 +35,13 @@ def _bspline_weights(positions: np.ndarray, count: int) -> np.ndarray:
 def upsample(grid: np.ndarray, height: int, width: int) -> np.ndarray:
     """Smoothly enlarge a cell grid; value [r, c] is located at the centre of cell (c, r)."""
     rows, cols = grid.shape
-    y = (np.arange(height) + 0.5) * rows / height - 0.5
-    x = (np.arange(width) + 0.5) * cols / width - 0.5
-    return _bspline_weights(y, rows) @ grid.astype(np.float32) @ _bspline_weights(x, cols).T
+    return upsample_weights(rows, height) @ grid.astype(np.float32) @ upsample_weights(cols, width).T
+
+
+@lru_cache(maxsize=128)
+def upsample_weights(count: int, size: int) -> np.ndarray:
+    """Weights that enlarge `count` cells to `size` samples along one axis."""
+    return _bspline_weights((np.arange(size) + 0.5) * count / size - 0.5, count)
 
 
 def fractal_noise(height: int, width: int, feature: float, octaves: int,

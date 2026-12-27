@@ -24,9 +24,17 @@ Educational 2D wildfire simulation with explainable hybrid AI. Python 3.12, pyga
 
 ## Architecture
 
-- `firemind/world/`, `camera.py` and `state.py` must not import pygame.
+- `firemind/world/`, `firemind/simulation/`, `camera.py` and `state.py` must not import pygame.
 - Rendering only reads world data. `App.update(dt)` changes state, `App.render()` draws it.
 - The logical grid (`WorldMap.terrain`, `tree_count`) is the source of truth for statistics.
+- The fire never changes the terrain. `FireSimulation.state` holds the fire states; a tick reads only the previous grid.
+- Fire ticks run only through `SimulationRunner` (fixed time step), never once per frame.
+- Fire effects (`rendering/fire_effects.py`) only read the simulation and use their own random generator and clock.
+  Never use `FireSimulation._random` for visuals.
+- Burned land (`rendering/burned_landscape.py`) is painted into copies of the cached map, block by block. Whole objects
+  are exchanged; roads, water and bridges are protected by the opacity of the scorched ground, not by cells.
+  Its variation depends only on the map seed and the position (`cell_random`).
+- Draw work caused by a tick is spread over several frames; keep single frames below 16 ms.
 - A map depends only on its seed and its `MapConfig`; the same pair always recreates the same map.
 - Environments are defined once: settings and plant distribution in `firemind/world/environment.py`, colours in
   `firemind/rendering/palettes.py`. Generator and renderer must not contain special cases for single environments.

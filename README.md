@@ -2,9 +2,9 @@
 
 Educational 2D wildfire simulation and explainable hybrid AI application.
 
-**Version 0.1.0: Phase 1 is complete.** The application generates, displays and inspects forest maps.
-Fire simulation and AI modules belong to later phases and are not included yet
-(see [ROADMAP.md](ROADMAP.md)).
+**Current state: Phase 2 in progress.** The application generates and displays forest maps and simulates
+fire on them with a Cellular Automaton. Fire controls and colours are temporary. Weather and AI modules
+belong to later phases and are not included yet (see [ROADMAP.md](ROADMAP.md)).
 
 ## Features
 
@@ -15,6 +15,9 @@ Fire simulation and AI modules belong to later phases and are not included yet
 - Smooth zoom at the cursor, panning, optional grid, fullscreen and resizable window
 - Cell inspection, terrain legend and statistics counted from the actual map data
 - Reset to the original map and copying of the seed
+- Reproducible fire simulation with play, pause and single steps
+- Animated flames, smoke, embers and firelight that adapt to the vegetation
+- Permanent destruction: charred forests, scorched ground, damaged houses and ruins
 - Works offline
 
 ## Installation
@@ -44,10 +47,13 @@ With the virtual environment activated (`.\.venv\Scripts\Activate.ps1`), `python
 |---|---|
 | Mouse wheel, `+`, `-` | Zoom (the wheel zooms at the cursor) |
 | Drag, arrow keys | Pan |
-| Click | Inspect a cell |
-| `N` | Open the New Map settings |
+| Click | Inspect a cell; a forest cell also catches fire |
+| `Space` | Play or pause the fire simulation (it starts paused) |
+| `N` | Advance one tick while paused |
+| `R` | Reset the fire; map and camera stay |
+| `M` | Open the New Map settings |
 | `D` or dice button | Instant random map with default settings |
-| `R` | Reset the map to its seed and settings |
+| Reset button | Restore map, camera and fire |
 | `F` / `C` | Fit map / reset camera to 100% |
 | `G` | Show or hide the grid |
 | `F11` | Fullscreen |
@@ -91,14 +97,44 @@ problem and does not generate a map.
 
 Presets are defined in `firemind/world/environment.py`, colours in `firemind/rendering/palettes.py`.
 
+## Fire simulation
+
+Every cell has a terrain, which never changes, and a fire state:
+
+```
+UNBURNED -> IGNITING (2 ticks) -> BURNING (8 ticks) -> SMOLDERING (4 ticks) -> BURNED
+```
+
+- Only burning cells spread fire, to their eight neighbours. Each burning neighbour has a 30% chance per
+  tick, so with `n` burning neighbours a cell ignites with probability `1 - 0.7^n`.
+- Grass, bushes and forest burn alike. Water, rocks, roads, bridges and buildings are `NON_FLAMMABLE`;
+  `CLEARED` cells are firebreaks (available in the engine, no control for it yet).
+- All cells change at the same moment: a tick reads the old grid and writes a second one.
+- Houses are tracked separately. Each burning cell touching a house adds 1 heat per tick. A heated house is
+  damaged, at 24 heat it is destroyed. Houses do not spread fire.
+- There are 5 ticks per second at any frame rate. The map seed also drives the fire: the same ignitions at the
+  same ticks always give the same result.
+
+Flames, smoke, embers and light are decoration: they read the fire states but never influence them. They
+stand still while the simulation is paused. Under heavy load the number of flames and particles is reduced
+automatically.
+
+Burned land stays burned until the fire is reset. The renderer paints a second, scorched version of the ground
+when a map is loaded. During a fire only the blocks of 5 x 5 cells that changed are painted again, with charred
+trees and ruins in place of the healthy ones, so a burned map is as fast as a healthy one.
+
+The parameters are defined in `firemind/simulation/fire_state.py`, the spread rule in `spread.py`.
+
 ## Test
 
 ```powershell
-.\.venv\Scripts\python.exe -m pytest -q                              # complete suite, about one minute
+.\.venv\Scripts\python.exe -m pytest -q                              # complete suite, about three minutes
 .\.venv\Scripts\python.exe -m pytest -q tests/test_environments.py   # a single file
+.\.venv\Scripts\python.exe -m pytest -v tests/test_fire_validation.py  # 60 complete fires against a second simulator
+.\.venv\Scripts\python.exe tests\benchmark_rendering.py               # drawing speed, opens a fullscreen window
 ```
 
-The tests use an off-screen display and open no windows. Run the complete suite in one process before
+The tests use an off-screen display and open no windows; only the benchmark does. Run the complete suite in one process before
 accepting a change.
 
 ## Structure
@@ -111,7 +147,8 @@ firemind/
   state.py              application state (no pygame)
   camera.py             world <-> screen conversion, zoom, pan (no pygame)
   world/                settings, environments, terrain types, river/road network, generator, statistics (no pygame)
-  rendering/            colour palettes, ground painting, sprites, water animation, world renderer
+  simulation/           fire states, spread rule, engine, house damage, timing (no pygame)
+  rendering/            fire effects, burned landscape, colour palettes, ground painting, sprites, water animation, world renderer
   ui/                   layout, theme, icons, widgets, interface panels, New Map dialog
   utils/                noise, drawing and SDL helpers
 tests/                  automated tests

@@ -6,9 +6,11 @@ from typing import TYPE_CHECKING
 
 import pygame
 
-from firemind.config import (APP_NAME, BACKGROUND, BORDER, FIRE, MUTED, PANEL, PRIMARY, SECONDARY, TEXT, WARNING,
-                             ZOOM_STEP)
+from firemind.config import (APP_NAME, BACKGROUND, BORDER, FIRE, FIRE_COLORS, MUTED, PANEL, PRIMARY, SECONDARY, TEXT,
+                             WARNING, ZOOM_STEP)
 from firemind.rendering.sprites import SpriteLibrary
+from firemind.simulation.damage import HouseStatus
+from firemind.simulation.fire_state import FireState
 from firemind.ui.icons import icon
 from firemind.ui.layout import compute_layout
 from firemind.ui.theme import draw_box, draw_paragraph, draw_text, font
@@ -25,18 +27,23 @@ TOOLTIP_DELAY = 0.45
 
 LEGEND = (Terrain.DENSE_FOREST, Terrain.SPARSE_FOREST, Terrain.BUSH, Terrain.GRASS, Terrain.WATER,
           Terrain.ROCK, Terrain.ROAD, Terrain.BRIDGE, Terrain.BUILDING)
-SHORTCUTS = (("Drag", "Pan the map"), ("Wheel", "Zoom at cursor"), ("Click", "Inspect a cell"),
+SHORTCUTS = (("Drag", "Pan the map"), ("Wheel", "Zoom at cursor"), ("Click", "Inspect, ignite"),
              ("Arrows", "Pan"), ("Esc", "Clear selection"))
+
+# States counted in the fire strip: label, colour of the dot, width of the column.
+FIRE_COUNTS = ((FireState.IGNITING, FIRE_COLORS["hot"], 92), (FireState.BURNING, FIRE, 96),
+               (FireState.SMOLDERING, FIRE_COLORS["ember"], 118), (FireState.BURNED, MUTED, 96))
+FIRE_HINT = "Click forest to ignite it   ·   Space: play / pause   ·   N: one tick   ·   R: reset fire"
 
 
 class Interface:
     def __init__(self, app: App, sprites: SpriteLibrary):
         self.app = app
         camera = app.camera
-        self.new_map = Button("new_map", app.open_map_dialog, "New Map", "Configure and generate a map  (N)",
+        self.new_map = Button("new_map", app.open_map_dialog, "New Map", "Configure and generate a map  (M)",
                               primary=True)
         self.random_map = Button("dice", app.random_map, tooltip="Instant random map with default settings  (D)")
-        self.reset = Button("reset", app.reset_map, "Reset", "Restore this map from its seed and settings  (R)")
+        self.reset = Button("reset", app.reset_map, "Reset", "Restore map, camera and fire to the start")
         self.fullscreen = Button("fullscreen", app.toggle_fullscreen, tooltip="Toggle fullscreen  (F11)")
         self.zoom_out = Button("minus", lambda: camera.zoom_by(1 / ZOOM_STEP), tooltip="Zoom out  (-)")
         self.zoom_in = Button("plus", lambda: camera.zoom_by(ZOOM_STEP), tooltip="Zoom in  (+)")
@@ -89,9 +96,22 @@ class Interface:
         self.seed_card = pygame.Rect(x, self.stats_card.bottom + GAP, inner, 86)
         self.copy_seed.rect = pygame.Rect(self.seed_card.right - PAD - 28, self.seed_card.bottom - 34, 28, 26)
 
+        # The fire strip floats over the lower edge of the map.
+        self.fire_strip = pygame.Rect(0, 0, 624, 30)
+        self.fire_strip.midbottom = (area.viewport.centerx, area.viewport.bottom - 8)
+        self._strip_background = blank(*self.fire_strip.size)
+        draw_box(self._strip_background, self._strip_background.get_rect(), SECONDARY, 8, BORDER)
+        self._strip_background.set_alpha(225)
+
     # --- Input ------------------------------------------------------------------
     def handle(self, event: pygame.event.Event) -> bool:
+        if event.type == pygame.MOUSEBUTTONDOWN and self.covers(event.pos):
+            return True  # a click on the strip must not ignite the cell behind it
         return any(widget.handle(event) for widget in self.widgets)
+
+    def covers(self, position) -> bool:
+        """True where the interface hides the map inside the viewport."""
+        return self.app.state is not None and self.fire_strip.collidepoint(position)
 
     def release(self) -> None:
         """Forget pressed widgets, for example when a dialog takes over the mouse."""
@@ -133,6 +153,7 @@ class Interface:
             self._draw_cell_information(screen)
             self._draw_statistics(screen)
             self._draw_scenario(screen)
+            self._draw_fire_strip(screen)
         self._draw_status_bar(screen)
         for widget in self.widgets:
             if widget is not self.copy_seed or self.app.state:
@@ -201,8 +222,10 @@ class Interface:
         terrain = state.world.terrain_at(col, row)
         info = TERRAIN_INFO[terrain]
         size = 66
-        if self._thumbnail_key != (state.selected, id(self.app.renderer)):
-            self._thumbnail_key = (state.selected, id(self.app.renderer))
+        renderer = self.app.renderer
+        key = state.selected, id(renderer), renderer.landscape.revision_at(col, row)  # the fire may change the picture
+        if self._thumbnail_key != key:
+            self._thumbnail_key = key
             self._thumbnail = self.app.renderer.thumbnail(state.selected, size)
         frame = pygame.Rect(card.left + PAD, card.top + 40, size, size)
         screen.blit(self._thumbnail, frame)
@@ -211,13 +234,50 @@ class Interface:
         draw_text(screen, info.label, (text_left, frame.top + 14), 18, TEXT, "semibold",
                   max_width=card.right - PAD - text_left)
         draw_text(screen, f"Column {col}", (text_left, frame.top + 36), 13, MUTED)
-        draw_text(screen, f"Row {row}", (text_left, frame.top + 54), 13, MUTED)
+        draw_text(screen, f"Row {row}{self._fire_note(col, row)}", (text_left, frame.top + 54), 13, MUTED,
+                  max_width=card.right - PAD + 6 - text_left)
         draw_paragraph(screen, info.description,
                        pygame.Rect(card.left + PAD, frame.bottom + 9, card.width - 2 * PAD, 36))
         self._draw_row(screen, card, card.bottom - 41, "Trees in cell", str(state.world.tree_count[row, col]))
         if terrain not in (Terrain.WATER, Terrain.ROAD, Terrain.BRIDGE, Terrain.BUILDING):
             self._draw_row(screen, card, card.bottom - 19, "Vegetation potential",
                            f"{state.world.vegetation[row, col] * 100:.0f}%")
+
+    def _fire_note(self, col: int, row: int) -> str:
+        """What the fire has done to a cell, or nothing if it is untouched."""
+        simulation = self.app.state.fire.simulation
+        state, house = simulation.state_at(col, row), simulation.damage.status_at(col, row)
+        if house:  # INTACT is 0
+            return f" · {house.label}"
+        return "" if state in (FireState.UNBURNED, FireState.NON_FLAMMABLE) else f" · {state.label}"
+
+    def _draw_fire_strip(self, screen: pygame.Surface) -> None:
+        """Tick counter and fire statistics; before the first fire a short explanation."""
+        strip, runner = self.fire_strip, self.app.state.fire
+        stats = runner.simulation.statistics()
+        screen.blit(self._strip_background, strip)
+        x, y = strip.left + 14, strip.centery
+        if runner.paused:
+            for offset in (0, 6):
+                screen.fill(MUTED, (x + offset, y - 5, 3, 10))
+        else:
+            pygame.draw.polygon(screen, PRIMARY, ((x, y - 5), (x + 9, y), (x, y + 5)))
+        x += 20
+        if stats.tick == 0 and stats.active == 0:
+            draw_text(screen, FIRE_HINT, (x, y - 1), 13, MUTED, max_width=strip.right - 10 - x)
+            return
+        self._draw_count(screen, x, "Tick", stats.tick)
+        x += 78
+        for state, color, width in FIRE_COUNTS:
+            draw_box(screen, (x, y - 3, 7, 7), color, 3)
+            self._draw_count(screen, x + 12, state.label, stats.cells[state])
+            x += width
+        hit = stats.houses[HouseStatus.DAMAGED] + stats.houses[HouseStatus.DESTROYED]
+        self._draw_count(screen, x, "Houses hit", hit)
+
+    def _draw_count(self, screen: pygame.Surface, x: int, label: str, value: int) -> None:
+        right = draw_text(screen, label, (x, self.fire_strip.centery - 1), 13, MUTED).right
+        draw_text(screen, str(value), (right + 5, self.fire_strip.centery - 1), 13, TEXT, "semibold")
 
     def _draw_statistics(self, screen: pygame.Surface) -> None:
         card, stats = self.stats_card, self.app.state.statistics

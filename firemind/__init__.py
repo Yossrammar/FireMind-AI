@@ -1,1 +1,1 @@
-"""FireMind AI - educational 2D wildfire simulation (Phase 1: foundation and interface)."""
+"""FireMind AI - educational 2D wildfire simulation (Phase 2: fire simulation)."""

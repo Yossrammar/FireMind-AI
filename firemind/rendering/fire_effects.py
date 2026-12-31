@@ -53,10 +53,8 @@ class FireEffects:
         self.sprites = fire_sprites()
         self.shape = rows, cols = world.terrain.shape
         rng = np.random.default_rng((world.seed, 5))  # only for the fixed arrangement of the flames
-        self.fuel = np.zeros(self.shape, dtype=np.float32)
-        for terrain, amount in FUEL.items():
-            self.fuel[world.terrain == terrain] = amount
-        self._place_flames(rng)
+        self._choose_flames(rng)
+        self.set_terrain(world.terrain)
         self._flicker = rng.uniform(5, 11, self.shape), rng.uniform(0, math.tau, self.shape)
         self.smoke = ParticlePool(MAX_SMOKE)
         self.embers = ParticlePool(MAX_EMBERS)
@@ -67,25 +65,22 @@ class FireEffects:
         self._simulation: FireSimulation | None = None
         self.clear()
 
-    def _place_flames(self, rng: np.random.Generator) -> None:
+    def set_terrain(self, terrain: np.ndarray) -> None:
+        """Also used after an edit: other vegetation burns with larger or smaller flames."""
+        self.fuel = np.zeros(self.shape, dtype=np.float32)
+        for kind, amount in FUEL.items():
+            self.fuel[terrain == kind] = amount
+        self._place_flames()
+
+    def _choose_flames(self, rng: np.random.Generator) -> None:
         """Choose fixed, irregular positions for the flames of every cell.
 
-        They may lie slightly outside their cell, which hides the grid and joins neighbours.
-        Next to water, roads, rocks and houses they are kept inside.
-        """
+        They may lie slightly outside their cell, which hides the grid and joins neighbours."""
         rows, cols = self.shape
         # One flame per quarter of the cell, strongly shifted, in random order.
         quarter = np.argsort(rng.random((rows, cols, FLAMES_PER_CELL)), axis=2)
-        dx = 0.27 + 0.46 * (quarter % 2) + rng.uniform(-0.36, 0.36, quarter.shape)
-        dy = 0.30 + 0.46 * (quarter // 2) + rng.uniform(-0.34, 0.34, quarter.shape)
-        burns = np.pad(self.fuel > 0, 1)
-        corners = {(i, j): burns[1 + i:rows + 1 + i, 1 + j:cols + 1 + j] for i in (-1, 0, 1) for j in (-1, 0, 1)}
-        left = corners[0, -1] & corners[-1, -1] & corners[1, -1]
-        right = corners[0, 1] & corners[-1, 1] & corners[1, 1]
-        above = corners[-1, 0] & corners[-1, -1] & corners[-1, 1]
-        below = corners[1, 0] & corners[1, -1] & corners[1, 1]
-        self._dx = np.clip(dx, np.where(left, -0.1, 0.26)[..., None], np.where(right, 1.1, 0.74)[..., None])
-        self._dy = np.clip(dy, np.where(above, 0.0, 0.34)[..., None], np.where(below, 1.1, 0.88)[..., None])
+        self._wanted_dx = 0.27 + 0.46 * (quarter % 2) + rng.uniform(-0.36, 0.36, quarter.shape)
+        self._wanted_dy = 0.30 + 0.46 * (quarter // 2) + rng.uniform(-0.34, 0.34, quarter.shape)
         self._size = rng.uniform(0.72, 1.28, quarter.shape)
         self._phase = rng.uniform(0, FLAME_FRAMES, quarter.shape)
         self._speed = rng.uniform(13, 21, quarter.shape)          # images per second
@@ -93,6 +88,18 @@ class FireEffects:
         self._variant = rng.integers(0, HOT_VARIANTS * COOL_VARIANTS, quarter.shape)
         # A flame appears when the density of its cell exceeds this value.
         self._rank = np.arange(FLAMES_PER_CELL) + rng.uniform(0, 1, quarter.shape)
+
+    def _place_flames(self) -> None:
+        """Next to water, roads, rocks, houses and firebreaks the flames are kept inside their cell."""
+        rows, cols = self.shape
+        burns = np.pad(self.fuel > 0, 1)
+        corners = {(i, j): burns[1 + i:rows + 1 + i, 1 + j:cols + 1 + j] for i in (-1, 0, 1) for j in (-1, 0, 1)}
+        left = corners[0, -1] & corners[-1, -1] & corners[1, -1]
+        right = corners[0, 1] & corners[-1, 1] & corners[1, 1]
+        above = corners[-1, 0] & corners[-1, -1] & corners[-1, 1]
+        below = corners[1, 0] & corners[1, -1] & corners[1, 1]
+        self._dx = np.clip(self._wanted_dx, np.where(left, -0.1, 0.26)[..., None], np.where(right, 1.1, 0.74)[..., None])
+        self._dy = np.clip(self._wanted_dy, np.where(above, 0.0, 0.34)[..., None], np.where(below, 1.1, 0.88)[..., None])
 
     def clear(self) -> None:
         """Remove everything at once: after a reset or for another simulation."""
@@ -146,7 +153,7 @@ class FireEffects:
         p, ticks = simulation.parameters, simulation.ticks_in_state
         igniting, burning, smoldering = (state == s for s in ACTIVE_STATES)
         growth = np.clip(ticks / p.igniting_ticks, 0, 1)
-        burned = np.clip(ticks / p.burning_ticks, 0, 1)
+        burned = np.clip(ticks / simulation.burning_ticks, 0, 1)
         cooling = np.clip(ticks / p.smoldering_ticks, 0, 1)
         self._flame_goal = np.select(
             [igniting, burning, smoldering],

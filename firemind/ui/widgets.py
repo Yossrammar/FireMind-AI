@@ -52,6 +52,8 @@ class Widget:
 
 
 class Button(Widget):
+    icon_size, gap, text_size = 18, 8, 14
+
     def __init__(self, icon_name: str, action: Callable[[], None], label: str = "",
                  tooltip: str = "", primary: bool = False):
         super().__init__(tooltip)
@@ -60,7 +62,8 @@ class Button(Widget):
     def on_click(self) -> None:
         self.action()
 
-    def draw(self, surface: pygame.Surface) -> None:
+    def _colors(self) -> tuple:
+        """Colours of the surface, the border and the text."""
         if self.primary:
             fill = lerp_color(PRIMARY, (120, 240, 204), self._tint * 0.6)
             border, ink = None, BACKGROUND
@@ -68,6 +71,10 @@ class Button(Widget):
             fill = lerp_color(SECONDARY, PANEL_HOVER, self._tint)
             border = lerp_color(BORDER, PRIMARY, self._tint * 0.6)
             ink = TEXT
+        return fill, border, ink
+
+    def draw(self, surface: pygame.Surface) -> None:
+        fill, border, ink = self._colors()
         if not self.enabled:
             fill, ink = lerp_color(fill, SECONDARY, 0.65), lerp_color(MUTED, SECONDARY, 0.4)
         rect = self.rect.move(0, 1) if self.pressed else self.rect
@@ -75,14 +82,35 @@ class Button(Widget):
         if not self.icon_name:
             draw_text(surface, self.label, (rect.centerx, rect.centery - 1), 14, ink, "semibold", "center")
             return
-        picture = icon(self.icon_name, 18, ink)
+        picture = icon(self.icon_name, self.icon_size, ink)
         if not self.label:
             surface.blit(picture, picture.get_rect(center=rect.center))
             return
-        width = 18 + 8 + font(14, "semibold").size(self.label)[0]
-        x = rect.centerx - width // 2
-        surface.blit(picture, (x, rect.centery - 9))
-        draw_text(surface, self.label, (x + 26, rect.centery - 1), 14, ink, "semibold")
+        x = rect.centerx - self.content_width // 2
+        surface.blit(picture, (x, rect.centery - self.icon_size // 2))
+        draw_text(surface, self.label, (x + self.icon_size + self.gap, rect.centery - 1), self.text_size, ink, "semibold")
+
+    @property
+    def content_width(self) -> int:
+        """Icon and label."""
+        return self.icon_size + self.gap + font(self.text_size, "semibold").size(self.label)[0]
+
+
+class ToolButton(Button):
+    """One of several buttons of which exactly one is active."""
+
+    icon_size, gap, text_size = 16, 5, 13
+
+    def __init__(self, icon_name: str, action: Callable[[], None], label: str, tooltip: str,
+                 is_active: Callable[[], bool]):
+        super().__init__(icon_name, action, label, tooltip)
+        self.is_active = is_active
+
+    def _colors(self) -> tuple:
+        fill, border, ink = super()._colors()
+        if self.is_active():
+            fill, border = lerp_color(SECONDARY, PRIMARY, 0.24 + 0.08 * self._tint), PRIMARY
+        return fill, border, ink if self.is_active() or self._tint else MUTED
 
 
 class Switch(Widget):
@@ -160,6 +188,10 @@ class Segmented(Widget):
         super().update(dt, mouse)
         self.hovered = self._index_at(mouse)
 
+    @property
+    def hovered_value(self):
+        return self.options[self.hovered][0] if self.hovered >= 0 else None
+
     def on_press(self, position) -> None:
         self.change(self.options[self._index_at(position)][0])
 
@@ -170,9 +202,12 @@ class Segmented(Widget):
             active = value == self.read()
             if active:
                 draw_box(surface, segment, lerp_color(SECONDARY, PRIMARY, 0.24), 7, PRIMARY)
-            elif i == self.hovered:
+            elif i == self.hovered and self.enabled:
                 draw_box(surface, segment.inflate(-4, -4), PANEL_HOVER, 5)
-            draw_text(surface, label, (segment.centerx, segment.centery - 1), 13, TEXT if active else MUTED,
+            ink = TEXT if active else MUTED
+            if not self.enabled:
+                ink = lerp_color(MUTED, SECONDARY, 0.4)
+            draw_text(surface, label, (segment.centerx, segment.centery - 1), 13, ink,
                       "semibold" if active else "regular", "center", max_width=segment.width - 8)
 
 
@@ -184,10 +219,6 @@ class Swatches(Segmented):
         super().__init__([(value, "") for value, _ in options], read, change)
         self.paint = dict(options)
         self._pictures: dict[tuple, pygame.Surface] = {}
-
-    @property
-    def hovered_value(self):
-        return self.options[self.hovered][0] if self.hovered >= 0 else None
 
     def draw(self, surface: pygame.Surface) -> None:
         for i, (value, _) in enumerate(self.options):

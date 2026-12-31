@@ -14,6 +14,7 @@ class Terrain(IntEnum):
     ROAD = 6
     BRIDGE = 7
     BUILDING = 8
+    FIREBREAK = 9
 
 
 @dataclass(frozen=True)
@@ -42,7 +43,10 @@ TERRAIN_INFO = {
         "Bridge", "Road section crossing the river.", (190, 176, 150)),
     Terrain.BUILDING: TerrainInfo(
         "Building", "Part of a village house.", (206, 108, 78)),
+    Terrain.FIREBREAK: TerrainInfo(
+        "Firebreak", "Cleared strip of bare earth. Fire cannot cross it.", (156, 124, 88)),
 }
 
 FOREST_TYPES = (Terrain.SPARSE_FOREST, Terrain.DENSE_FOREST)
+VEGETATION = (Terrain.DENSE_FOREST, Terrain.SPARSE_FOREST, Terrain.BUSH, Terrain.GRASS)  # everything that can burn
 ROAD_TYPES = (Terrain.ROAD, Terrain.BRIDGE)

@@ -34,7 +34,7 @@ def test_selection_outside_the_map_is_rejected(one_world):
 @pytest.mark.parametrize("size", [MIN_WINDOW, (1366, 768), (1600, 900), (1920, 1080), (2560, 1440), (400, 300)])
 def test_layout_areas_do_not_overlap(size):
     layout = compute_layout(*size)
-    areas = [layout.top, layout.left, layout.viewport, layout.right, layout.status]
+    areas = [layout.top, layout.left, layout.viewport, layout.simulation, layout.right, layout.status]
     for i, area in enumerate(areas):
         assert area.collidelist(areas[i + 1:]) == -1
     window = layout.top.unionall(areas)
@@ -68,7 +68,7 @@ def test_cards_and_widgets_fit_at_every_size(app):
     ui = app.interface
     for size in (MIN_WINDOW, (1366, 768), (1920, 1080)):
         ui.resize(*size)
-        left = [ui.controls_card, ui.legend_card] + ([ui.shortcut_card] if ui.show_shortcuts else [])
+        left = [ui.controls_card, ui.legend_card] + ([ui.shortcut_card] if ui.show_shortcuts else []) + [ui.tools_card]
         for panel, cards in ((ui.layout.left, left),
                              (ui.layout.right, [ui.cell_card, ui.stats_card, ui.seed_card])):
             assert all(panel.contains(card) for card in cards)

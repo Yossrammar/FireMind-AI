@@ -34,7 +34,7 @@ def touches_opposite_edges(mask: np.ndarray) -> bool:
 
 def test_map_has_expected_size_and_all_terrain_types(world):
     assert (world.cols, world.rows) == (MAP_COLS, MAP_ROWS) == (60, 40)
-    assert set(np.unique(world.terrain)) == {int(t) for t in Terrain}
+    assert set(np.unique(world.terrain)) == {int(t) for t in Terrain if t != Terrain.FIREBREAK}  # only made by hand
     assert set(TERRAIN_INFO) == set(Terrain)
 
 

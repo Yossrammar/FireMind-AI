@@ -1,6 +1,19 @@
-"""Play, pause and single steps. Converts real time into simulation ticks."""
+"""Play, pause, speed and single steps. Converts real time into simulation ticks."""
 
+from enum import Enum
+
+import numpy as np
+
+from firemind.config import SIMULATION_SPEEDS
 from firemind.simulation.engine import FireSimulation
+from firemind.simulation.fire_state import FireState
+
+
+class SimulationStatus(Enum):
+    READY = "Ready"                # nothing has been simulated yet
+    RUNNING = "Running"
+    PAUSED = "Paused"
+    EXTINGUISHED = "Extinguished"  # there was a fire and it has gone out
 
 
 class SimulationRunner:
@@ -9,20 +22,40 @@ class SimulationRunner:
     Every frame reports how much time has passed. The time is collected and a tick
     is made whenever a full tick interval is available. A fast computer therefore
     draws more frames between two ticks, but gets exactly the same ticks.
+
+    The speed only changes how quickly the time is collected. At 8x the ticks follow
+    each other faster, but none is left out, so the fire is the same at every speed.
     """
 
     def __init__(self, simulation: FireSimulation):
         self.simulation = simulation
         self.paused = True
+        self.speed = 1
         self._waiting = 0.0  # part of the next tick that has already passed (0..1)
 
     def toggle(self) -> None:
         self.paused = not self.paused
 
+    def set_speed(self, speed: float) -> None:
+        """Takes effect at once. The part of the next tick that has already passed is kept."""
+        if speed not in SIMULATION_SPEEDS:
+            raise ValueError(f"speed must be one of {SIMULATION_SPEEDS}")
+        self.speed = speed
+
+    @property
+    def status(self) -> SimulationStatus:
+        if not self.paused:
+            return SimulationStatus.RUNNING
+        if self.simulation.tick == 0:
+            return SimulationStatus.READY
+        if self.simulation.is_active or not np.any(self.simulation.state == FireState.BURNED):
+            return SimulationStatus.PAUSED
+        return SimulationStatus.EXTINGUISHED
+
     def advance(self, seconds: float) -> None:
         if self.paused:
             return
-        self._waiting += seconds * self.simulation.parameters.ticks_per_second
+        self._waiting += seconds * self.simulation.parameters.ticks_per_second * self.speed
         # The tiny tolerance absorbs rounding errors, e.g. twelve times 1/60 s is not exactly 0.2 s.
         while self._waiting >= 1 - 1e-9 and not self.paused:
             self._waiting = max(0.0, self._waiting - 1)
@@ -35,6 +68,7 @@ class SimulationRunner:
         return self.paused
 
     def reset(self) -> None:
+        """Back to tick 0, paused. The chosen speed stays."""
         self.simulation.reset()
         self.paused = True
         self._waiting = 0.0

@@ -10,8 +10,9 @@ import pytest
 from firemind.app import App
 from firemind.rendering import burned_landscape as landscape_module
 from firemind.rendering.burned_landscape import (BLACKENED, BLOCK, BROWNED, BURNED, COLLAPSING, GLOWING_REMAINS, HEALTHY,
-                                                 IGNITED, cell_random, rescale_part, visual_stages)
+                                                 IGNITED, cell_random, visual_stages)
 from firemind.rendering.burned_sprites import burned_sprites
+from firemind.rendering.scaling import rescale_part
 from firemind.rendering.sprites import sprite_library
 from firemind.rendering.world_renderer import LEVELS, PX, WorldRenderer
 from firemind.simulation.damage import HouseStatus
@@ -81,7 +82,7 @@ def enlarge(cells: np.ndarray) -> np.ndarray:
 
 
 def grown(cells: np.ndarray, distance: int) -> np.ndarray:
-    return landscape_module._grown(cells, distance)
+    return landscape_module.grown(cells, distance)
 
 
 # --- What burned land looks like -------------------------------------------------------------
@@ -141,7 +142,7 @@ def test_every_tree_keeps_its_place(renderer):
         assert abs(left + image.get_width() / 2 - tree.x * PX) <= 1 and abs(top + image.get_height() / 2 - tree.y * PX) <= 1
         used.add(id(image))
     assert len(used) > 20  # many different dead trees
-    assert landscape._logs  # and some have fallen
+    assert any(tree.log for tree in trees)  # and some have fallen
 
 
 def test_dead_trees_are_never_cut_off_by_their_image():
@@ -185,7 +186,7 @@ def test_no_log_lies_on_a_road_or_in_the_water(renderer):
     logs = {id(log) for log in burned_sprites().logs}
     paths = [distance_field(group, world.cols, world.rows, 8) for group in (world.roads, world.rivers)]
     found = 0
-    for image, left, top, *_ in landscape._debris:
+    for image, left, top, *_ in {entry for debris in landscape._debris_in.values() for entry in debris}:
         if id(image) in logs:
             x, y = np.nonzero(pygame.surfarray.array_alpha(image) > 0)
             for field in paths:
@@ -237,8 +238,8 @@ def test_houses_follow_their_damage_state(renderer):
 
 
 def test_ruins_keep_size_and_place(renderer):
-    for i, house in enumerate(renderer.world.houses):
-        images = renderer.landscape._houses[i]
+    for house in renderer.world.houses:
+        images = renderer.landscape._damaged_houses[house]
         size = house.cols * PX, house.rows * PX
         damaged, ruin = images[HouseStatus.DAMAGED], images[HouseStatus.DESTROYED]
         assert damaged.get_size() == ruin.get_size() == size

@@ -10,7 +10,7 @@ from firemind.utils.noise import fractal_noise, smoothstep
 from firemind.world.environment import PRESETS, Growth
 from firemind.world.map_config import MapConfig, MapGenerationError, MapSize, validate_seed
 from firemind.world.network import create_network, find_bridges
-from firemind.world.terrain import Terrain
+from firemind.world.terrain import FOREST_TYPES, Terrain
 from firemind.world.world_map import House, Prop, Species, WorldMap, union_distance
 
 VILLAGE_RADIUS = 9
@@ -56,7 +56,7 @@ def generate_world(seed: int, config: MapConfig = MapConfig()) -> WorldMap:
             square |= np.hypot(x - vx, y - vy) < 1.8
     plantable = _plant(terrain, config, potential, river_edge, road_edge, square, houses, rng)
 
-    trees, bushes, rocks = _create_props(terrain, growth, rng)
+    trees, bushes, rocks, conifer_chance = create_props(terrain, growth, rng)
     tree_count = np.zeros((rows, cols), dtype=np.int32)
     for tree in trees:
         tree_count[int(tree.y), int(tree.x)] += 1
@@ -66,7 +66,7 @@ def generate_world(seed: int, config: MapConfig = MapConfig()) -> WorldMap:
         terrain=terrain, vegetation=np.clip(potential, 0, 1).astype(np.float32),
         trees=trees, bushes=bushes, rocks=rocks, houses=houses, villages=villages,
         rivers=network.rivers, roads=network.roads, bridges=find_bridges(network),
-        plantable=plantable, tree_count=tree_count)
+        plantable=plantable, tree_count=tree_count, conifer_chance=conifer_chance)
 
 
 # --- Villages ----------------------------------------------------------------
@@ -220,26 +220,35 @@ def _scatter(col: int, row: int, count: int, jitter: float, rng: np.random.Gener
     return [(col + float(dx), row + float(dy)) for dx, dy in offsets]
 
 
-def _create_props(terrain, growth: Growth, rng: np.random.Generator):
+def create_props(terrain, growth: Growth, rng: np.random.Generator):
+    """Trees, bushes and rocks of a whole map, and the chance of conifers in every cell."""
     trees, bushes, rocks = [], [], []
     # Regions of low values grow broadleaf trees, regions of high values conifers.
     conifer_chance = smoothstep(0.35, 0.7, fractal_noise(*terrain.shape, 11, 2, rng) + growth.conifers)
-
     for (row, col), value in np.ndenumerate(terrain):
-        if value in (Terrain.DENSE_FOREST, Terrain.SPARSE_FOREST):
-            dense = value == Terrain.DENSE_FOREST
-            count = int(rng.integers(3, 5) if dense else rng.integers(1, 3))
-            for x, y in _scatter(col, row, count, 0.2, rng):
-                if rng.random() < conifer_chance[row, col]:
-                    kind = Species.SPRUCE if rng.random() < growth.spruce_share else Species.PINE
-                else:
-                    kind = rng.choice((Species.OAK, Species.MAPLE, Species.BIRCH), p=growth.broadleaf)
-                size = rng.choice(3, p=(0.25, 0.45, 0.3) if dense else (0.35, 0.45, 0.2))
-                trees.append(Prop(x, y, int(size), int(rng.integers(VARIANTS)), int(kind)))
-        elif value == Terrain.BUSH:
-            for x, y in _scatter(col, row, int(rng.integers(2, 5)), 0.18, rng):
-                bushes.append(Prop(x, y, int(rng.integers(3)), int(rng.integers(VARIANTS))))
-        elif value == Terrain.ROCK:
-            for x, y in _scatter(col, row, int(rng.integers(1, 4)), 0.3, rng):
-                rocks.append(Prop(x, y, int(rng.integers(3)), int(rng.integers(VARIANTS))))
-    return tuple(trees), tuple(bushes), tuple(rocks)
+        props = create_cell_props(value, col, row, conifer_chance[row, col], growth, rng)
+        (trees if value in FOREST_TYPES else bushes if value == Terrain.BUSH else rocks).extend(props)
+    return tuple(trees), tuple(bushes), tuple(rocks), conifer_chance
+
+
+def create_cell_props(terrain: int, col: int, row: int, conifer_chance: float, growth: Growth,
+                      rng: np.random.Generator) -> list[Prop]:
+    """What grows or lies in one cell. The map editor uses the same rules (see planting.py)."""
+    props = []
+    if terrain in FOREST_TYPES:
+        dense = terrain == Terrain.DENSE_FOREST
+        count = int(rng.integers(3, 5) if dense else rng.integers(1, 3))
+        for x, y in _scatter(col, row, count, 0.2, rng):
+            if rng.random() < conifer_chance:
+                kind = Species.SPRUCE if rng.random() < growth.spruce_share else Species.PINE
+            else:
+                kind = rng.choice((Species.OAK, Species.MAPLE, Species.BIRCH), p=growth.broadleaf)
+            size = rng.choice(3, p=(0.25, 0.45, 0.3) if dense else (0.35, 0.45, 0.2))
+            props.append(Prop(x, y, int(size), int(rng.integers(VARIANTS)), int(kind)))
+    elif terrain == Terrain.BUSH:
+        for x, y in _scatter(col, row, int(rng.integers(2, 5)), 0.18, rng):
+            props.append(Prop(x, y, int(rng.integers(3)), int(rng.integers(VARIANTS))))
+    elif terrain == Terrain.ROCK:
+        for x, y in _scatter(col, row, int(rng.integers(1, 4)), 0.3, rng):
+            props.append(Prop(x, y, int(rng.integers(3)), int(rng.integers(VARIANTS))))
+    return props

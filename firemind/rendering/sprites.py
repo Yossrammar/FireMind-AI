@@ -16,14 +16,11 @@ from firemind.rendering.palettes import MIXED, PALETTES, Palette
 from firemind.utils.drawing import blank, blur, lerp_color, shade, shrink, thick_line
 from firemind.world.environment import Environment
 from firemind.world.generator import VARIANTS
-from firemind.world.world_map import House, Species
+from firemind.world.world_map import BUSH_RADIUS, ROCK_RADIUS, TREE_RADIUS, House, Species
 
 SS = 3  # supersampling factor
 LIGHT_ANGLE = math.radians(225)  # direction towards the light (screen y points down)
 
-TREE_RADIUS = (0.40, 0.50, 0.61)  # canopy radius in cells for sizes 0, 1, 2
-BUSH_RADIUS = (0.17, 0.22, 0.28)
-ROCK_RADIUS = (0.20, 0.28, 0.37)
 
 VARIANT_TONE = (0.92, 1.0, 1.07, 0.98)
 ROOFS = ((178, 84, 62), (156, 72, 58), (92, 108, 124), (166, 116, 72), (118, 88, 78), (190, 104, 66))
@@ -206,6 +203,7 @@ class HouseLook:
     chimney: tuple[float, float]
 
 
+@lru_cache(maxsize=64)  # the editor shows a house before it is built
 def paint_house(house: House) -> pygame.Surface:
     return paint_house_with_look(house)[0]
 

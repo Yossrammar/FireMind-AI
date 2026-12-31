@@ -1,6 +1,6 @@
 """Fire states of a cell and the adjustable parameters of the simulation.
 
-The terrain says what a cell IS (forest, water, road ...) and never changes.
+The terrain says what a cell IS (forest, water, road ...). Fire never changes it.
 The fire state says what is HAPPENING there. Both are stored in separate grids.
 """
 
@@ -16,7 +16,7 @@ class FireState(IntEnum):
     BURNING = 2        # the only state that spreads fire
     SMOLDERING = 3     # still hot, no longer spreads fire
     BURNED = 4         # burned out for good
-    CLEARED = 5        # vegetation removed (firebreak), cannot burn
+    CLEARED = 5        # firebreak: vegetation removed, cannot burn
     NON_FLAMMABLE = 6  # water, rock, road, bridge, building
 
     @property
@@ -27,14 +27,14 @@ class FireState(IntEnum):
 ACTIVE_STATES = (FireState.IGNITING, FireState.BURNING, FireState.SMOLDERING)
 
 # Buildings are here because they are not vegetation: their damage is tracked in damage.py.
-NON_FLAMMABLE_TERRAIN = (Terrain.WATER, Terrain.ROCK, Terrain.ROAD, Terrain.BRIDGE, Terrain.BUILDING)
+NON_FLAMMABLE_TERRAIN = (Terrain.WATER, Terrain.ROCK, Terrain.ROAD, Terrain.BRIDGE, Terrain.BUILDING, Terrain.FIREBREAK)
 
 
 @dataclass(frozen=True)
 class FireParameters:
     spread_probability: float = 0.30  # chance per burning neighbour and tick
     igniting_ticks: int = 2
-    burning_ticks: int = 8
+    burning_ticks: int = 8            # of sparse forest; fuel.py defines the other vegetation
     smoldering_ticks: int = 4
     ticks_per_second: float = 5.0
     house_strength: int = 24          # heat a house withstands; see damage.py

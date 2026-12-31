@@ -5,15 +5,15 @@ water, sand and bridges are transparent, following their real painted shape.
 Laying this image over the healthy ground therefore never touches them, whatever the cells say.
 """
 
-from collections.abc import Generator, Sequence
+from collections.abc import Generator
 
 import numpy as np
 import pygame
 
 from firemind.config import GROUND_CELL_PX
-from firemind.rendering.ground import _blend
-from firemind.rendering.palettes import PALETTES
-from firemind.utils.noise import smoothstep, upsample
+from firemind.rendering.ground import Part, _blend
+from firemind.rendering.palettes import Palette
+from firemind.utils.noise import smoothstep, upsample_part
 from firemind.world.terrain import Terrain
 from firemind.world.world_map import House, WorldMap
 
@@ -38,36 +38,48 @@ def _bridge_distance(world: WorldMap, x: np.ndarray, y: np.ndarray) -> np.ndarra
     return distance
 
 
-def away_from_bridges(world: WorldMap, height: int, width: int) -> np.ndarray:
-    """0 on bridges, 1 everywhere else, with a soft border."""
+def bridge_distances(world: WorldMap) -> np.ndarray | None:
+    """Distance to the bridges for the whole map, 8 values per cell. None if there are no bridges."""
     if not world.bridges:
-        return np.ones((height, width), dtype=np.float32)
+        return None
     y, x = (np.mgrid[0:world.rows * 8, 0:world.cols * 8].astype(np.float32) + 0.5) / 8
-    return smoothstep(0.03, 0.25, upsample(_bridge_distance(world, x, y), height, width))
+    return _bridge_distance(world, x, y)
 
 
-def scorchable(world: WorldMap, fields: dict[str, np.ndarray]) -> np.ndarray:
-    """How strongly fire can mark the ground at each pixel: 0 = never (road, water ...), 1 = fully."""
-    height, width = fields["road"].shape
+def away_from_bridges(distances: np.ndarray | None, shape: tuple[int, int], part: Part) -> np.ndarray:
+    """0 on bridges, 1 everywhere else, with a soft border, for a part of a ground with this complete shape."""
+    if distances is None:
+        return np.ones([wanted.stop - wanted.start for wanted in part], dtype=np.float32)
+    return smoothstep(0.03, 0.25, upsample_part(distances, *shape, part))
+
+
+def scorchable(fields: dict[str, np.ndarray], away: np.ndarray) -> np.ndarray:
+    """How strongly fire can mark the ground at each pixel: 0 = never (road, water, firebreak ...), 1 = fully.
+
+    `away` comes from away_from_bridges(). The vegetation plays no role here.
+    """
     wobble = fields["wobble"]
     amount = smoothstep(-0.07, -0.24, fields["road"] + wobble * 0.5)
     amount *= smoothstep(-0.36, -0.50, fields["river"] + wobble * 0.4)
     amount *= 1 - 0.75 * smoothstep(0.30, 0.15, fields["paths"])
-    return amount * away_from_bridges(world, height, width)
+    amount *= 1 - smoothstep(-0.30, -0.04, fields["firebreak"])
+    return amount * away
 
 
-def paint_scorched_colors(world: WorldMap, fields: dict[str, np.ndarray]) -> Generator[None, None, np.ndarray]:
-    """Colours of the burned land, [y, x, rgb], painted in several steps. Uses the noise and relief of the healthy ground."""
+def paint_scorched_colors(terrain: np.ndarray, palette: Palette, fields: dict[str, np.ndarray], shape: tuple[int, int],
+                          part: Part) -> Generator[None, None, np.ndarray]:
+    """Colours of the burned land, [y, x, rgb], painted in several steps. Uses the noise and relief of the healthy ground.
+
+    `shape` is the size of the whole ground and `part` the area that `fields` belongs to.
+    """
     large, medium, fine, grain = (fields[name] for name in ("large", "medium", "fine", "grain"))
-    height, width = large.shape
-    palette = PALETTES[world.config.environment]
 
     def mask(*types: Terrain) -> np.ndarray:
-        return upsample(np.isin(world.terrain, types), height, width)
+        return upsample_part(np.isin(terrain, types), *shape, part)
 
     dense, sparse, bush = mask(Terrain.DENSE_FOREST), mask(Terrain.SPARSE_FOREST), mask(Terrain.BUSH)
     # Open land: brown soil with dark burned patches and pale remnants of dry grass.
-    image = np.empty((height, width, 3), dtype=np.float32)
+    image = np.empty((*large.shape, 3), dtype=np.float32)
     image[:] = SCORCHED_SOIL
     _blend(image, palette.bare or palette.dirt, np.full_like(large, 0.16))  # soil colour of the environment
     _blend(image, DARK_BROWN, 0.85 * smoothstep(0.30, 0.68, medium * 0.65 + fine * 0.35))
@@ -93,15 +105,14 @@ def paint_scorched_colors(world: WorldMap, fields: dict[str, np.ndarray]) -> Gen
     return image
 
 
-def remove_old_shadows(world: WorldMap, colors: np.ndarray, opacity: np.ndarray, clean: np.ndarray,
+def remove_old_shadows(colors: np.ndarray, opacity: np.ndarray, away: np.ndarray, clean: np.ndarray,
                        shadows: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     """Shadows of healthy plants also fall on sand, water and roads, which do not burn.
 
     There the burned ground shows the `clean` ground without shadows, so that no tree
     leaves its shadow behind. Returns the new colours and opacity.
     """
-    height, width = opacity.shape
-    total = np.maximum(opacity, np.clip(shadows * 8, 0, 1) * away_from_bridges(world, height, width))
+    total = np.maximum(opacity, np.clip(shadows * 8, 0, 1) * away)
     share = (opacity / np.maximum(total, 1e-6))[..., None]
     return clean + (colors - clean) * share, total
 
@@ -113,34 +124,34 @@ def attach_opacity(image: pygame.Surface, opacity: np.ndarray) -> pygame.Surface
     return result
 
 
-def ruin_ground(house: House, ground: pygame.Surface, opacity: np.ndarray, fine: np.ndarray) -> pygame.Surface:
-    """Irregular patch of ash around a destroyed house. It also hides the shadow of the lost roof."""
+def ruin_area(house: House, shape: tuple[int, int]) -> pygame.Rect:
+    """Pixels of the ground (complete shape: rows, columns) that ruin_ground() paints."""
     cell = GROUND_CELL_PX
     before, after = RUIN_MARGIN
     area = pygame.Rect(round((house.col - before) * cell), round((house.row - before) * cell),
                        round((house.cols + before + after) * cell), round((house.rows + before + after) * cell))
-    area = area.clip(ground.get_rect())
+    return area.clip((0, 0, shape[1], shape[0]))
+
+
+def ruin_ground(house: House, area: pygame.Rect, ground: pygame.Surface, opacity: np.ndarray, fine: np.ndarray
+                ) -> pygame.Surface:
+    """Irregular patch of ash around a destroyed house. It also hides the shadow of the lost roof.
+
+    `area` comes from ruin_area(); the other values are the burned ground of exactly this area.
+    """
+    cell = GROUND_CELL_PX
+    before, after = RUIN_MARGIN
     y, x = np.mgrid[area.top:area.bottom, area.left:area.right].astype(np.float32) / cell
     # Distance to the border of the patch, in cells; the noise frays the border.
     inside = np.minimum.reduce((x - house.col + before, house.col + house.cols + after - x,
                                 y - house.row + before, house.row + house.rows + after - y))
-    window = np.s_[area.top:area.bottom, area.left:area.right]
-    soft = smoothstep(0.02, 0.34, inside + (fine[window] - 0.5) * 0.6)
+    soft = smoothstep(0.02, 0.34, inside + (fine - 0.5) * 0.6)
     # Rounded corners look more natural than a rectangle.
     cx, cy = area.centerx / cell, area.centery / cell
     corner = (np.abs(x - cx) / (area.width / 2 / cell)) ** 4 + (np.abs(y - cy) / (area.height / 2 / cell)) ** 4
-    return attach_opacity(ground.subsurface(area), soft * smoothstep(1.10, 0.62, corner) * opacity[window])
+    return attach_opacity(ground, soft * smoothstep(1.10, 0.62, corner) * opacity)
 
 
 def ruin_ground_position(house: House) -> tuple[float, float]:
     """Top left corner of ruin_ground() in cells (it is cut off at the border of the map)."""
     return max(0.0, house.col - RUIN_MARGIN[0]), max(0.0, house.row - RUIN_MARGIN[0])
-
-
-def cast_shadows(ground: pygame.Surface, shadows: Sequence[tuple[pygame.Surface, float, float]]) -> None:
-    """Draw soft shadows (image, x and y of the centre in cells) without adding them up."""
-    layer = pygame.Surface(ground.get_size(), pygame.SRCALPHA)
-    for shadow, x, y in shadows:
-        layer.blit(shadow, (x * GROUND_CELL_PX - shadow.get_width() / 2, y * GROUND_CELL_PX - shadow.get_height() / 2),
-                   special_flags=pygame.BLEND_RGBA_MAX)
-    ground.blit(layer, (0, 0))

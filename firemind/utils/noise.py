@@ -28,14 +28,24 @@ def _bspline_weights(positions: np.ndarray, count: int) -> np.ndarray:
     weights = np.zeros((len(positions), count), dtype=np.float32)
     rows = np.arange(len(positions))
     for offset, part in enumerate(parts, start=-1):
-        np.add.at(weights, (rows, np.clip(base + offset, 0, count - 1)), part)
+        weights[rows, np.clip(base + offset, 0, count - 1)] += part
     return weights
 
 
 def upsample(grid: np.ndarray, height: int, width: int) -> np.ndarray:
     """Smoothly enlarge a cell grid; value [r, c] is located at the centre of cell (c, r)."""
-    rows, cols = grid.shape
-    return upsample_weights(rows, height) @ grid.astype(np.float32) @ upsample_weights(cols, width).T
+    return upsample_part(grid, height, width, np.s_[0:height, 0:width])
+
+
+def upsample_part(grid: np.ndarray, height: int, width: int, part: tuple[slice, slice]) -> np.ndarray:
+    """The same, but only the given rows and columns of the enlarged grid are calculated."""
+    weights, near = [], []
+    for count, size, wanted in zip(grid.shape, (height, width), part):
+        # Only the values up to 2 cells around the part have an influence.
+        first, last = int(wanted.start * count / size) - 2, int(wanted.stop * count / size) + 3
+        near.append(slice(max(0, first), min(count, last)))
+        weights.append(upsample_weights(count, size)[wanted, near[-1]])
+    return weights[0] @ grid[tuple(near)].astype(np.float32) @ weights[1].T
 
 
 @lru_cache(maxsize=128)
@@ -50,16 +60,49 @@ def fractal_noise(height: int, width: int, feature: float, octaves: int,
 
     Every octave adds details twice as small and half as strong.
     """
-    total = np.zeros((height, width), dtype=np.float32)
-    strength = 1.0
-    for _ in range(octaves):
-        rows = int(height / feature) + 4
-        cols = int(width / feature) + 4
-        lattice = rng.random((rows, cols), dtype=np.float32)
-        y = np.arange(height) / feature + 1
-        x = np.arange(width) / feature + 1
-        total += strength * (_bspline_weights(y, rows) @ lattice @ _bspline_weights(x, cols).T)
-        strength *= 0.5
-        feature = max(feature / 2, 1.0)
-    low, high = float(total.min()), float(total.max())
-    return (total - low) / (high - low)
+    return NoiseField(height, width, feature, octaves, rng).values
+
+
+@lru_cache(maxsize=256)
+def _lattice_weights(start: int, stop: int, feature: float, count: int, whole: bool) -> tuple[np.ndarray, slice]:
+    """Weights for the samples start..stop of one axis, and the part of the `count` lattice values they refer to."""
+    positions = np.arange(start, stop) / feature + 1
+    first, last = (0, count) if whole else (int(positions[0]) - 1, min(count, int(positions[-1]) + 3))
+    return _bspline_weights(positions - first, last - first), slice(first, last)
+
+
+class NoiseField:
+    """Fractal noise of which any part can be calculated again later.
+
+    Only the small random lattices have to be remembered for that, not the large result:
+    set `values` to None when the whole field is not needed any more.
+    """
+
+    def __init__(self, height: int, width: int, feature: float, octaves: int, rng: np.random.Generator):
+        self.shape = height, width
+        self._octaves = []  # (random lattice, size of its cells in output samples, strength)
+        strength = 1.0
+        for _ in range(octaves):
+            lattice = rng.random((int(height / feature) + 4, int(width / feature) + 4), dtype=np.float32)
+            self._octaves.append((lattice, feature, strength))
+            strength *= 0.5
+            feature = max(feature / 2, 1.0)
+        total = self._sum(np.s_[0:height, 0:width])
+        self._low, self._high = float(total.min()), float(total.max())
+        self.values: np.ndarray | None = self._scaled(total)
+
+    def part(self, part: tuple[slice, slice]) -> np.ndarray:
+        """The noise of the given rows and columns."""
+        return self.values[part] if self.values is not None else self._scaled(self._sum(part))
+
+    def _scaled(self, total: np.ndarray) -> np.ndarray:
+        return (total - self._low) / (self._high - self._low)
+
+    def _sum(self, part: tuple[slice, slice]) -> np.ndarray:
+        total = np.zeros([wanted.stop - wanted.start for wanted in part], dtype=np.float32)
+        for lattice, feature, strength in self._octaves:
+            (rows, near_rows), (cols, near_cols) = (
+                _lattice_weights(wanted.start, wanted.stop, feature, count, wanted.stop - wanted.start == size)
+                for wanted, count, size in zip(part, lattice.shape, self.shape))
+            total += strength * (rows @ lattice[near_rows, near_cols] @ cols.T)
+        return total

@@ -6,6 +6,7 @@ every tick in 60 complete fires on different maps. A mistake would have to be ma
 two different ways, to stay unnoticed.
 """
 
+import math
 from dataclasses import replace
 from functools import lru_cache
 
@@ -16,6 +17,7 @@ from firemind.simulation.damage import HouseStatus
 from firemind.simulation.engine import FireSimulation
 from firemind.simulation.fire_state import FireParameters, FireState
 from firemind.simulation.runner import SimulationRunner
+from firemind.simulation.weather import Weather, WindDirection
 from firemind.world.environment import Environment
 from firemind.world.generator import generate_world
 from firemind.world.map_config import MapGenerationError, MapSize, preset_config
@@ -29,12 +31,18 @@ LONGEST_FIRE = 3000  # ticks; every fire must be out long before
 class ReferenceFire:
     """The rules, written down as directly as possible: slow, but easy to check by reading."""
 
-    CAN_BURN = ("GRASS", "BUSH", "SPARSE_FOREST", "DENSE_FOREST")
+    # vegetation: (how easily it catches fire, how many ticks it burns)
+    FUEL = {"GRASS": (1.25, 4), "BUSH": (1.1, 6), "SPARSE_FOREST": (1.0, 8), "DENSE_FOREST": (0.9, 12)}
+    # where the wind comes from, in degrees clockwise from north
+    COMPASS = {"N": 0, "NE": 45, "E": 90, "SE": 135, "S": 180, "SW": 225, "W": 270, "NW": 315}
 
-    def __init__(self, world):
+    def __init__(self, world, weather):
+        names = [[Terrain(int(value)).name for value in row] for row in world.terrain]
+        self.fuel = [[self.FUEL.get(name, (0, 0)) for name in row] for row in names]
+        self.air = 2.718281828459045 ** (0.03 * (weather.temperature - 20) - 0.02 * (weather.humidity - 40))
+        self.wind, self.speed = self.COMPASS.get(weather.wind.name), weather.wind_speed
         self.rows, self.cols = world.rows, world.cols
-        self.state = [["unburned" if Terrain(int(value)).name in self.CAN_BURN else "protected" for value in row]
-                      for row in world.terrain]
+        self.state = [["unburned" if name in self.FUEL else "protected" for name in row] for row in names]
         self.age = [[0] * self.cols for _ in range(self.rows)]
         self.houses = [(h.row, h.col, h.rows, h.cols) for h in world.houses]
         self.heat = [0] * len(self.houses)
@@ -44,25 +52,33 @@ class ReferenceFire:
         if self.state[row][col] == "unburned":
             self.state[row][col], self.age[row][col] = new, 0
 
+    def chance(self, r, c, r2, c2):
+        """That a burning cell (r, c) ignites its neighbour (r2, c2) within one tick."""
+        wind = 1.0
+        if self.wind is not None:
+            direction = math.degrees(math.atan2(c2 - c, r - r2))  # of the fire, clockwise from north
+            wind = 2.718281828459045 ** (self.speed / 40 * math.cos(math.radians(direction - self.wind - 180)))
+        return min(0.9, 0.3 * self.fuel[r2][c2][0] * self.air * wind)
+
     def tick(self):
         chance = self.random.random((self.rows, self.cols)).tolist()  # one number per cell, row by row
         burning = [(r, c) for r in range(self.rows) for c in range(self.cols) if self.state[r][c] == "burning"]
-        neighbours: dict[tuple[int, int], int] = {}
+        safe: dict[tuple[int, int], float] = {}  # chance that no neighbour ignites the cell
         for r, c in burning:
             for r2 in (r - 1, r, r + 1):
                 for c2 in (c - 1, c, c + 1):
                     if (r2, c2) != (r, c) and 0 <= r2 < self.rows and 0 <= c2 < self.cols:
-                        neighbours[r2, c2] = neighbours.get((r2, c2), 0) + 1
+                        safe[r2, c2] = safe.get((r2, c2), 1.0) * (1 - self.chance(r, c, r2, c2))
 
         # Collect all changes first and apply them together: every decision uses the old grid.
         changes = []
-        for (r, c), n in neighbours.items():
-            if self.state[r][c] == "unburned" and chance[r][c] < 1 - 0.7 ** n:
+        for (r, c), no_fire in safe.items():
+            if self.state[r][c] == "unburned" and chance[r][c] < 1 - no_fire:
                 changes.append((r, c, "igniting"))
         for r in range(self.rows):
             for c in range(self.cols):
                 self.age[r][c] += 1
-                for now, duration, after in (("igniting", 2, "burning"), ("burning", 8, "smoldering"),
+                for now, duration, after in (("igniting", 2, "burning"), ("burning", self.fuel[r][c][1], "smoldering"),
                                              ("smoldering", 4, "burned")):
                     if self.state[r][c] == now and self.age[r][c] == duration:
                         changes.append((r, c, after))
@@ -103,6 +119,12 @@ def scenario(number):
     return world, actions
 
 
+def weather_of(number):
+    """Every scenario has its own weather; all wind directions and extreme values appear."""
+    rng = np.random.default_rng((number, 78))
+    return Weather(list(WindDirection)[number % 9], int(rng.integers(0, 61)), int(rng.integers(0, 46)), int(rng.integers(5, 71)))
+
+
 def play(simulation, actions, ticks=None) -> bytes:
     """Run a fire until it is out (or for a number of ticks); returns a record of every tick."""
     history = []
@@ -121,7 +143,8 @@ def play(simulation, actions, ticks=None) -> bytes:
 def test_engine_agrees_with_the_reference(number):
     world, actions = scenario(number)
     terrain = world.terrain.copy()
-    simulation, reference = FireSimulation.for_world(world), ReferenceFire(world)
+    weather = weather_of(number)
+    simulation, reference = FireSimulation.for_world(world, weather=weather), ReferenceFire(world, weather)
     start = simulation.state.copy()
     while simulation.tick <= max(actions) or simulation.is_active:
         for kind, col, row in actions.get(simulation.tick, ()):
@@ -147,7 +170,7 @@ def test_engine_agrees_with_the_reference(number):
     simulation.reset()
     assert np.array_equal(simulation.state, start) and not simulation.damage.heat.any()
     replay = play(simulation, actions)
-    assert replay == play(FireSimulation.for_world(world), actions)
+    assert replay == play(FireSimulation.for_world(world, weather=weather), actions)
     assert np.array_equal(simulation.state, final[0])
 
 

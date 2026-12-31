@@ -2,12 +2,12 @@
 
 Layers, bottom to top:
     cached:     ground -> soft shadows -> road markings, tufts -> bridge -> props and houses
-                (burned_landscape.py repaints the parts of this image that the fire has changed)
+                (painted by map_painter.py; burned_landscape.py repaints the parts that the fire has changed)
     per frame:  scaled view -> animated water -> animated fire -> grid -> hover and selection
 """
 
 import math
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from time import perf_counter
 
 import numpy as np
@@ -15,21 +15,26 @@ import pygame
 
 from firemind import config
 from firemind.camera import Camera
-from firemind.rendering.burned_landscape import BurnedLandscape, SceneObject, rescale_part
+from firemind.rendering.burned_landscape import BurnedLandscape, grown
 from firemind.rendering.fire_effects import FireEffects
 from firemind.rendering.fire_sprites import prepare_fire_sprites
-from firemind.rendering.ground import paint_ground
-from firemind.rendering.sprites import SpriteLibrary, paint_bridge, paint_house, soft_shadow
-from firemind.rendering.water import WaterAnimation
+from firemind.rendering.map_painter import EDIT_REACH, MapPainter, finish, pixels, window
+from firemind.rendering.scaling import rescale_part
+from firemind.rendering.sprites import SpriteLibrary
+from firemind.rendering.water import PaintedWaterAnimation, WaterAnimation
 from firemind.simulation.engine import FireSimulation
 from firemind.utils.drawing import blank
 from firemind.world.terrain import Terrain
-from firemind.world.world_map import Bridge, WorldMap, distance_field, union_distance
+from firemind.world.world_map import Cell, Content, House, Prop, WorldMap, props_by_cell
 
 # The world image is also stored in smaller copies. Shrinking a copy that is
 # already close to the wanted zoom is faster and looks better.
 LEVELS = (64, 48, 32, 24, 16)
 PX = config.WORLD_CELL_PX
+EDIT_AREA = 4, 3        # cells (columns, rows) that are painted at most in one frame after an edit (about 8 ms)
+SMALL_EDIT_AREA = 3, 2  # the same in a frame that also had to change the map (about 5 ms)
+SHORT_WORK_MS, LONG_WORK_MS = 0.7, 2.5  # so much other work makes the area smaller, or leaves no time for painting
+LARGE_EDIT_AREA = 10, 8  # the same behind the loading screen
 EXACT_COPY_LIMIT = 12_000_000  # largest whole-map copy, in pixels (4 bytes each), kept at the current zoom
 
 
@@ -45,7 +50,15 @@ class WorldRenderer:
         self._last_move = 0.0
         self._exact: pygame.Surface | None = None  # whole map at the current zoom
         self._exact_scale = 0.0
-        self.landscape = BurnedLandscape(world, sprites)
+        self.painter = MapPainter(world, sprites)
+        self.landscape = BurnedLandscape(self.painter)
+        self._outdated = np.zeros(world.terrain.shape, dtype=bool)  # edited cells and neighbours, not yet painted again
+        self._edited = np.zeros_like(self._outdated)   # unconfirmed edits: cells that differ from the healthy map
+        self._pending = np.zeros_like(self._outdated)  # edited or erased cells that still look as before
+        self._new_paths = np.zeros_like(self._outdated)  # unconfirmed edits: footpaths of other houses
+        self._work_ms = 0.0  # time that the present frame has already spent on edits
+        self._map_replaced = False  # the whole picture has to be scaled again
+        self.edited_cells: set[Cell] = set()  # confirmed edits: cells that may differ from the generated map
         self._grid: pygame.Surface | None = None
         self._grid_key = None
 
@@ -57,25 +70,15 @@ class WorldRenderer:
         """
         yield 0.05, "Preparing textures"
         fields: dict[str, np.ndarray] = {}
-        ground = yield from paint_ground(self.world, fields)
-        yield 0.50, "Casting shadows"
-        houses = [(house, paint_house(house)) for house in self.world.houses]
-        fields["clean"] = pygame.surfarray.array3d(ground).swapaxes(0, 1).astype(np.float32)
-        fields["plant_shadows"] = self._add_shadows(ground, houses)
-        yield 0.60, "Adding road and meadow details"
-        size = (self.world.cols * PX, self.world.rows * PX)
-        image = pygame.transform.smoothscale(ground.convert(), size)
-        self._add_ground_details(image)
-        for bridge in self.world.bridges:
-            self._add_bridge(image, bridge)
+        image = yield from self.painter.paint(fields=fields)
         yield 0.70, "Preparing scorched earth"
-        objects = self._scene_objects(houses)
-        for _ in self.landscape.prepare_ground(fields, objects):
+        for _ in self.landscape.prepare_ground(fields):
             yield 0.72, "Preparing scorched earth"
         fields.clear()  # large arrays that are not needed any more
+        self.painter.ground.forget_whole_fields()
         yield 0.75, "Planting trees"
         base = image.copy()  # the map without objects; burned areas are painted on it
-        image.blits([(item.image, item.place(item.image)) for item in objects], False)
+        self.painter.draw_objects(image)
         yield 0.86, "Preparing fire effects"
         for _ in prepare_fire_sprites():
             yield 0.87, "Preparing fire effects"
@@ -86,114 +89,160 @@ class WorldRenderer:
             target = (self.world.cols * cell, self.world.rows * cell)
             originals[cell] = image if cell == PX else pygame.transform.smoothscale(image, target)
         yield 0.95, "Preparing burned objects"
-        self.landscape.prepare_objects(base, originals, objects)
+        self.landscape.prepare_objects(base, originals)
         self.levels = self.landscape.levels
         self.water = [WaterAnimation(self.world, i) for i in range(len(self.world.rivers))]
+        self.painted_water = PaintedWaterAnimation(self.world)
+        self._filled_water: np.ndarray | None = None
+        self._water_version = -1
+        self._follow_water()
         yield 1.0, "Ready"
 
-    def _add_shadows(self, ground: pygame.Surface, houses) -> np.ndarray:
-        """Collect all shadows in one layer. Taking the maximum instead of adding
-        keeps overlapping shadows from turning black. Returns the strength (0..1) of the
-        plant shadows, which disappear when the plants burn."""
-        cell = config.GROUND_CELL_PX
-        layer = blank(*ground.get_size())
-        cache: dict[int, pygame.Surface] = {}
+    # --- Editing -----------------------------------------------------------------
+    def edit_cell(self, cell: Cell, terrain: Terrain, plants: Iterable[Prop], is_original: bool = False) -> None:
+        """Give a cell another content. The next frames paint its surroundings again.
 
-        def cast(sprite: pygame.Surface, x: float, y: float, offset: float, alpha: int) -> None:
-            shadow = cache.get(id(sprite))
-            if shadow is None:
-                half = pygame.transform.smoothscale(
-                    sprite, (max(1, sprite.get_width() * cell // PX), max(1, sprite.get_height() * cell // PX)))
-                shadow = cache[id(sprite)] = soft_shadow(half, alpha, 3)
-            position = ((x + offset) * cell - shadow.get_width() / 2, (y + offset) * cell - shadow.get_height() / 2)
-            layer.blit(shadow, position, special_flags=pygame.BLEND_RGBA_MAX)
+        `is_original`: the edits of this cell were erased, it is as in the last confirmed map.
+        """
+        self._begin_edit()
+        self._edited[cell[1], cell[0]] = not is_original
+        self._change_cell(cell, terrain, plants)
 
-        for tree in self.world.trees:
-            cast(self.sprites.trees[tree.kind, tree.size, tree.variant], tree.x, tree.y, 0.22, 125)
-        for bush in self.world.bushes:
-            cast(self.sprites.bushes[bush.size, bush.variant], bush.x, bush.y, 0.08, 105)
-        plant_shadows = pygame.surfarray.array_alpha(layer).T.astype(np.float32) / 255
-        for rock in self.world.rocks:
-            cast(self.sprites.rocks[rock.size, rock.variant], rock.x, rock.y, 0.10, 125)
-        for house, sprite in houses:
-            for offset in (0.12, 0.26, 0.40):  # a stretched shadow makes the house look tall
-                cast(sprite, house.col + house.cols / 2, house.row + house.rows / 2, offset, 135)
-        ground.blit(layer, (0, 0))
-        return plant_shadows
-
-    def _add_ground_details(self, image: pygame.Surface) -> None:
-        self._add_centre_lines(image)
-        palette = self.sprites.palette
-        rng = np.random.default_rng((self.world.seed, 3))
-        density = {Terrain.GRASS: 9, Terrain.BUSH: 7, Terrain.SPARSE_FOREST: 5, Terrain.ROCK: 2}
-        details = []
-        for (row, col), value in np.ndenumerate(self.world.terrain):
-            for _ in range(round(density.get(value, 0) * palette.tuft_density)):
-                sprite = self.sprites.tufts[rng.integers(len(self.sprites.tufts))]
-                details.append((sprite, col + rng.random(), row + rng.random()))
-            if value == Terrain.GRASS and rng.random() < palette.flower_chance:  # small groups of one flower type
-                flower = self.sprites.flowers[rng.integers(len(self.sprites.flowers))]
-                cx, cy = col + rng.random(), row + rng.random()
-                details += [(flower, cx + dx, cy + dy) for dx, dy in rng.normal(0, 0.2, (rng.integers(3, 9), 2))]
-
-        if not details:
+    def edit_houses(self, houses: Sequence[House], confirmed: Sequence[House]) -> None:
+        """Show other houses. `confirmed` are those of the last confirmed map. The cells below the houses are
+        edited separately."""
+        if tuple(houses) == self.painter.house_list:
             return
-        x = np.array([d[1] for d in details], dtype=np.float32)
-        y = np.array([d[2] for d in details], dtype=np.float32)
-        samples = 8
-        # Flower groups may reach slightly past the map border, hence the clipping.
-        column = np.clip(x * samples, 0, self.world.cols * samples - 1).astype(int)
-        line = np.clip(y * samples, 0, self.world.rows * samples - 1).astype(int)
-        near_road, near_water = (distance_field(paths, self.world.cols, self.world.rows, samples)[line, column]
-                                 for paths in (self.world.roads, self.world.rivers))
-        free = (near_road < -0.25) & (near_water < -0.5)
-        image.blits([(sprite, (int(dx * PX) - sprite.get_width() // 2, int(dy * PX) - sprite.get_height() // 2))
-                     for (sprite, dx, dy), ok in zip(details, free) if ok], False)
+        self._begin_edit()
+        paths = self.painter.set_houses(houses)
+        self._new_paths = np.zeros_like(paths) if tuple(houses) == tuple(confirmed) else self._new_paths | paths
+        self._outdated |= paths
+        self.painter.changed_borders |= paths
 
-    def _add_centre_lines(self, image: pygame.Surface) -> None:
-        """Dashed lines; every dash follows the curve of its road."""
-        for road in self.world.roads:
-            others = tuple(other for other in self.world.roads if other is not road)
-            junction = union_distance(others, *road.points.T) > -0.15  # no markings inside junctions
-            points = road.points * PX
-            for start in range(0, len(points) - 3, 6):
-                if junction[start:start + 4].any():
-                    continue
-                curve = points[start:start + 4]
-                direction = np.gradient(curve, axis=0)
-                direction /= np.hypot(*direction.T)[:, None]
-                side = np.column_stack((-direction[:, 1], direction[:, 0])) * 1.6
-                outline = np.vstack((curve + side, (curve - side)[::-1])).tolist()
-                pygame.draw.polygon(image, (232, 200, 116), outline)
-                pygame.draw.aalines(image, (232, 200, 116), True, outline)
+    def change_cells(self, contents: Mapping[Cell, Content]) -> None:
+        """Change the confirmed map itself, even during a fire. Used for firebreaks."""
+        for cell, content in contents.items():
+            self._change_cell(cell, *content)
+        self.landscape.note_changes(contents)
+        self.edited_cells.update(contents)
+        self.effects.set_terrain(self.painter.terrain)
 
-    @staticmethod
-    def _add_bridge(image: pygame.Surface, bridge: Bridge) -> None:
-        (ax, ay), (bx, by) = bridge
-        deck = paint_bridge(math.hypot(bx - ax, by - ay) * PX, 1.5 * PX)
-        deck = pygame.transform.rotozoom(deck, -math.degrees(math.atan2(by - ay, bx - ax)), 1.0)
-        centre = pygame.Vector2((ax + bx) / 2, (ay + by) / 2) * PX
-        # The shadow falls sideways onto the water, never along the road.
-        direction = pygame.Vector2(bx - ax, by - ay).normalize()
-        side = direction.rotate(90) if direction.rotate(90).dot((1, 1)) > 0 else direction.rotate(-90)
-        shadow = soft_shadow(pygame.transform.smoothscale_by(deck, 0.86), 130, 6)
-        image.blit(shadow, shadow.get_rect(center=centre + side * 26))
-        image.blit(deck, deck.get_rect(center=centre))
+    def _begin_edit(self) -> None:
+        if not self.landscape.is_edited:
+            while self._outdated.any():  # firebreaks belong to the confirmed map, so they have to be finished first
+                self._paint_edits(self.painter.whole)
+                self._map_replaced = True
+            self.landscape.begin_edit()
 
-    def _scene_objects(self, houses) -> list[SceneObject]:
-        """All objects from top to bottom, so that nearer ones are drawn over farther ones."""
-        sprites = self.sprites
-        items = [SceneObject(sprites.trees[t.kind, t.size, t.variant], t.x, t.y, "tree", t) for t in self.world.trees]
-        items += [SceneObject(sprites.bushes[b.size, b.variant], b.x, b.y, "bush", b) for b in self.world.bushes]
-        items += [SceneObject(sprites.rocks[r.size, r.variant], r.x, r.y, "rock", r) for r in self.world.rocks]
-        items += [SceneObject(sprite, house.col + house.cols / 2, house.row + house.rows / 2, "house", house=i)
-                  for i, (house, sprite) in enumerate(houses)]
-        return sorted(items, key=lambda item: (item.y, item.x))
+    def _change_cell(self, cell: Cell, terrain: Terrain, plants: Iterable[Prop]) -> None:
+        self._pending[cell[1], cell[0]] = True
+        self.painter.set_cell(cell, terrain, plants)
+        self._outdated[window(pygame.Rect(cell, (1, 1)).inflate(2 * EDIT_REACH, 2 * EDIT_REACH).clip(self.painter.whole))] = True
+
+    def _paint_edits(self, visible: pygame.Rect, limit: tuple[int, int] = EDIT_AREA) -> list[pygame.Rect]:
+        """Paint a limited part of the outdated cells, visible ones first. Returns the renewed area in cells."""
+        if not self._outdated.any():
+            return []
+        near_edits = grown(self._edited, EDIT_REACH) | self._new_paths
+        erased = self._outdated & ~near_edits & self.landscape.is_edited
+        renewed = []
+        self._follow_water()
+        if erased.any():  # nothing has to be painted there: the original picture still exists
+            self._outdated &= near_edits
+            renewed = self.landscape.show_original(erased, near_edits | self._outdated)
+        if self._outdated.any():
+            renewed.append(self._paint_edited_part(visible, limit))
+        self._pending &= self._outdated
+        return renewed
+
+    def note_work(self, milliseconds: float) -> None:
+        """An edit has taken time: the next frame paints less, or nothing at all (see pending_cells())."""
+        self._work_ms += milliseconds
+
+    def _paint_edited_part(self, visible: pygame.Rect, limit: tuple[int, int]) -> pygame.Rect:
+        shown = visible.clip(self.painter.whole)
+        area = shown if shown and self._outdated[window(shown)].any() else self.painter.whole
+        rows, cols = np.nonzero(self._outdated[window(area)])
+        near = (rows < rows[0] + limit[1]) & (cols >= cols[0]) & (cols < cols[0] + limit[0])
+        rows, cols = rows[near] + area.top, cols[near] + area.left
+        left, top = int(cols.min()), int(rows.min())
+        cells = pygame.Rect(left, top, int(cols.max()) + 1 - left, int(rows.max()) + 1 - top)
+        image = finish(self.painter.paint(cells))
+        self.painter.draw_objects(image, cells)
+        if self.landscape.is_edited:
+            self.landscape.show_edit(cells, image)
+        else:
+            self.landscape.show_change(cells, image)
+        self._outdated[window(cells)] = False
+        return cells
+
+    def pending_cells(self) -> list[Cell]:
+        """Edited cells that are not visible in the picture yet, because they wait for one of the next frames."""
+        return [(col, row) for row, col in np.argwhere(self._pending).tolist()]
+
+    def _follow_water(self) -> None:
+        """Ripples belong to the water that is visible now."""
+        self.painter.update_shapes()
+        ground, terrain = self.painter.ground, self.painter.terrain
+        if ground.water_version != self._water_version:
+            self._water_version = ground.water_version
+            self.painted_water.set_water(ground.painted_water(terrain), ground.water_at)
+            filled = ground.filled_water(terrain)
+            self._filled_water = filled if filled.any() else None
+
+    def cancel_edits(self, originals: Mapping[Cell, Content], houses: Sequence[House] | None = None) -> None:
+        """Return to the last confirmed map. `originals` describes the edited cells as they were before."""
+        if houses is not None:
+            self.painter.set_houses(houses)
+        for cell, (terrain, plants) in originals.items():
+            self.painter.set_cell(cell, terrain, plants)
+        for marks in (self._outdated, self._edited, self._pending, self._new_paths, self.painter.changed_borders):
+            marks[:] = False
+        self._follow_water()
+        self.show_healthy_map()
+
+    def keep_edits(self, edited: Iterable[Cell]) -> None:
+        """The edited map becomes the healthy map for the next fire."""
+        while self._outdated.any():
+            self._paint_edits(self.painter.whole)
+            self._map_replaced = True
+        self.landscape.keep_edits(edited)
+        self._edited[:] = self._new_paths[:] = False
+        self.edited_cells.update(edited)
+        self.effects.set_terrain(self.painter.terrain)
+
+    def restore_generated_map(self, world: WorldMap) -> Iterator[float]:
+        """Undo all confirmed edits. `world` is the generated map. Generator: paints a small part per step and
+        yields the progress."""
+        self.show_healthy_map()
+        props = props_by_cell(world)
+        contents = {cell: (world.terrain_at(*cell), props.get(cell, ())) for cell in self.edited_cells}
+        yield from self.replace_contents(contents, world.houses)
+        self.edited_cells = set()
+
+    def replace_contents(self, contents: Mapping[Cell, Content], houses: Sequence[House]) -> Iterator[float]:
+        """Give many cells and all houses a new content behind the loading screen, for example that of a saved
+        scenario. Generator: paints a small part per step and yields the progress."""
+        self.edit_houses(houses, confirmed=self.painter.house_list)  # so that changed footpaths are painted, too
+        for cell, content in contents.items():
+            self.edit_cell(cell, *content)
+        total = np.count_nonzero(self._outdated)
+        while self._outdated.any():
+            self._paint_edits(self.painter.whole, LARGE_EDIT_AREA)
+            self._map_replaced = True
+            yield 1 - np.count_nonzero(self._outdated) / total
+        self.keep_edits(contents)
+
+    def show_healthy_map(self) -> None:
+        """Remove at once everything the fire or unconfirmed edits have painted."""
+        if self.landscape.restore():
+            self._map_replaced = True
 
     # --- Drawing one frame ------------------------------------------------------
     def draw(self, screen: pygame.Surface, camera: Camera, time: float, show_grid: bool,
              hovered: tuple[int, int] | None, selected: tuple[int, int] | None,
-             simulation: FireSimulation | None = None, paused: bool = False) -> None:
+             simulation: FireSimulation | None = None, paused: bool = False,
+             hover_outline: tuple = (config.TEXT, 110)) -> None:
         area = pygame.Rect(camera.viewport)
         screen.set_clip(area)
         start = perf_counter()
@@ -202,21 +251,26 @@ class WorldRenderer:
         landscape_ms = (perf_counter() - start) * 1000
         self._draw_view(screen, camera, area, time)
         for river in self.water:
-            river.draw(screen, camera, time)
+            river.draw(screen, camera, time, self._filled_water)
+        self.painted_water.draw(screen, camera, time)
         if simulation:
             self.effects.draw(screen, camera, landscape_ms)
         if show_grid:
             self._draw_grid(screen, camera, area)
         if hovered and hovered != selected:
-            self._draw_cell_frame(screen, camera, hovered, config.TEXT, 110)
+            self._draw_cell_frame(screen, camera, hovered, *hover_outline)
         if selected:
             self._draw_cell_frame(screen, camera, selected, config.PRIMARY, 255)
         screen.set_clip(None)
 
     def _follow_fire(self, camera: Camera, simulation: FireSimulation, paused: bool) -> None:
         """Let the map burn where the simulation says so."""
+        work, self._work_ms = self._work_ms, 0.0
         changed, reset = self.landscape.update(simulation, _visible_cells(camera), paused)
-        if reset:
+        if work <= LONG_WORK_MS:
+            changed = changed + self._paint_edits(_visible_cells(camera), SMALL_EDIT_AREA if work > SHORT_WORK_MS else EDIT_AREA)
+        if reset or self._map_replaced:
+            self._map_replaced = False
             if self._exact and self._exact_scale == camera.scale:
                 self._scale_whole_map(camera)
             else:
@@ -224,7 +278,8 @@ class WorldRenderer:
                 self._view_key = None
             return
         if not changed:
-            self.landscape.catch_up()
+            if work <= SHORT_WORK_MS:
+                self.landscape.catch_up()
             return
         if self._view is not self._exact:
             self._exact_scale = 0.0  # not in use and now outdated
@@ -233,7 +288,7 @@ class WorldRenderer:
             cell, part = self._view_source
             source = self.levels[cell].subsurface(part)
             for cells in changed:
-                area = pygame.Rect(cells.left * cell, cells.top * cell, cells.width * cell, cells.height * cell)
+                area = pixels(cells, cell)
                 if area.colliderect(part):
                     self.landscape.bring_up_to_date(cell, cells)
                     rescale_part(source, self._view, area.move(-part.left, -part.top))
@@ -241,8 +296,7 @@ class WorldRenderer:
             cell, _ = self._level_for(self._exact_scale)
             for cells in changed:
                 self.landscape.bring_up_to_date(cell, cells)
-                rescale_part(self.levels[cell], self._exact, pygame.Rect(cells.left * cell, cells.top * cell,
-                                                                         cells.width * cell, cells.height * cell))
+                rescale_part(self.levels[cell], self._exact, pixels(cells, cell))
 
     def _draw_view(self, screen: pygame.Surface, camera: Camera, area: pygame.Rect, time: float) -> None:
         """Copy the visible part of the world. It is rescaled only when the camera moved."""

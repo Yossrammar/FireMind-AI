@@ -5,9 +5,9 @@ import pygame
 import pytest
 
 from firemind.app import App
-from firemind.config import MIN_WINDOW
 from firemind.simulation.engine import FireSimulation
 from firemind.simulation.fire_state import FireState
+from firemind.tools import IGNITE
 from firemind.world.map_config import MapConfig, MapSize
 from firemind.world.terrain import FOREST_TYPES, Terrain
 
@@ -22,6 +22,8 @@ def running_app():
 
 @pytest.fixture
 def app(running_app):
+    for dialog in running_app._dialogs:
+        dialog.close()
     running_app.camera.fit(animate=False)
     running_app.state.select(None)
     running_app.reset_fire()
@@ -54,7 +56,8 @@ def cell_of(app, *terrains) -> tuple[int, int]:
     return int(col), int(row)
 
 
-def click_cell(app, cell):
+def ignite_by_click(app, cell):
+    app.select_tool(IGNITE)
     x, y = app.camera.world_to_screen(cell[0] + 0.5, cell[1] + 0.5)
     click(app, (round(x), round(y)))
 
@@ -66,23 +69,8 @@ def map_pixels(app) -> np.ndarray:
     return pygame.surfarray.array3d(app.screen.subsurface(app.interface.layout.viewport))
 
 
-def test_click_ignites_forest_and_still_selects(app):
-    cell = cell_of(app, *FOREST_TYPES)
-    click_cell(app, cell)
-    simulation = app.state.fire.simulation
-    assert app.state.selected == cell
-    assert simulation.state_at(*cell) == FireState.IGNITING
-    assert simulation.statistics().active == 1 and simulation.tick == 0  # still paused
-
-
-@pytest.mark.parametrize("terrain", [t for t in Terrain if t not in FOREST_TYPES])
-def test_click_on_other_terrain_only_selects(app, terrain):
-    cell = cell_of(app, terrain)
-    click_cell(app, cell)
-    assert app.state.selected == cell and not app.state.fire.simulation.is_active
-
-
 def test_dragging_does_not_ignite(app):
+    app.select_tool(IGNITE)
     x, y = (round(v) for v in app.camera.world_to_screen(*(v + 0.5 for v in cell_of(app, *FOREST_TYPES))))
     pygame.event.post(pygame.event.Event(pygame.MOUSEBUTTONDOWN, pos=(x, y), button=1))
     pygame.event.post(pygame.event.Event(pygame.MOUSEMOTION, pos=(x + 30, y), rel=(30, 0), buttons=(1, 0, 0)))
@@ -93,7 +81,8 @@ def test_dragging_does_not_ignite(app):
 
 def test_keys_control_the_simulation(app):
     world, fire = app.state.world, app.state.fire
-    click_cell(app, cell_of(app, *FOREST_TYPES))
+    app.state.select((5, 5))
+    ignite_by_click(app, cell_of(app, *FOREST_TYPES))
     assert fire.paused
     app.step(1.0)
     assert fire.simulation.tick == 0
@@ -117,7 +106,7 @@ def test_keys_control_the_simulation(app):
 
 
 def test_new_map_dialog_has_its_own_key_and_holds_the_fire(app):
-    click_cell(app, cell_of(app, *FOREST_TYPES))
+    ignite_by_click(app, cell_of(app, *FOREST_TYPES))
     press(app, pygame.K_SPACE)
     press(app, pygame.K_m)
     assert app.dialog.is_open
@@ -145,7 +134,6 @@ def test_drawing_speed_does_not_change_the_fire(app, fps):
 
 
 def test_overlay_shows_the_fire_and_disappears_after_reset(app, monkeypatch):
-    monkeypatch.setattr(app.interface, "fire_strip", pygame.Rect(-2000, -2000, 624, 30))  # compare only the map
     # Firelight and smoke of the neighbours would cover the ash; they have their own tests.
     monkeypatch.setattr(app.renderer.effects, "enabled", False)
     clean = map_pixels(app)
@@ -161,18 +149,6 @@ def test_overlay_shows_the_fire_and_disappears_after_reset(app, monkeypatch):
     assert 0 < (burning != clean).any(axis=2).mean() < 0.5
     app.reset_fire()
     assert np.array_equal(map_pixels(app), clean)
-
-
-def test_strip_stays_inside_the_map_area_and_catches_clicks(app):
-    for size in (MIN_WINDOW, (1366, 768), (1920, 1080)):
-        app.interface.resize(*size)
-        assert app.interface.layout.viewport.contains(app.interface.fire_strip)
-    app._apply_size()
-    app.camera.scale = app.camera._target_scale = 60  # now the map lies behind the strip
-    app.camera._target_centre = None
-    before = app.state.selected
-    click(app, app.interface.fire_strip.center)
-    assert app.state.selected == before and not app.state.fire.simulation.is_active
 
 
 def test_fire_can_be_drawn_at_every_zoom_and_place(app):
@@ -250,7 +226,8 @@ def test_fire_goes_out_pauses_at_that_tick_and_everything_can_go_on(app):
         out_at, final = simulation.tick, simulation.state.copy()
         for _ in range(40):  # two seconds later
             app.step(1 / 20)
-        assert app.state.fire.paused and simulation.tick == out_at
+        assert app.state.fire.paused and simulation.tick == out_at and app.results.is_open
+        app.results.close()
         assert np.array_equal(simulation.state, final)
         return out_at
 

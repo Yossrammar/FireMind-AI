@@ -160,12 +160,13 @@ def test_which_terrain_can_burn(terrain):
     grid = forest(3, 3)
     grid[1, 1] = terrain
     simulation = FireSimulation(grid, parameters=ALWAYS)
-    protected = terrain in (Terrain.WATER, Terrain.ROCK, Terrain.ROAD, Terrain.BRIDGE, Terrain.BUILDING)
+    protected = terrain in (Terrain.WATER, Terrain.ROCK, Terrain.ROAD, Terrain.BRIDGE, Terrain.BUILDING, Terrain.FIREBREAK)
+    start = FireState.CLEARED if terrain == Terrain.FIREBREAK else FireState.NON_FLAMMABLE
     assert (terrain in NON_FLAMMABLE_TERRAIN) == protected
-    assert simulation.state_at(1, 1) == (FireState.NON_FLAMMABLE if protected else FireState.UNBURNED)
+    assert simulation.state_at(1, 1) == (start if protected else FireState.UNBURNED)
     simulation.ignite(0, 0)
     run(simulation, 60)
-    assert simulation.state_at(1, 1) == (FireState.NON_FLAMMABLE if protected else FireState.BURNED)
+    assert simulation.state_at(1, 1) == (start if protected else FireState.BURNED)
     assert simulation.ignite(1, 1) is False
     assert grid[1, 1] == terrain  # the terrain itself never changes
 
